@@ -1,0 +1,98 @@
+export type Area =
+  | "Salud"
+  | "Trabajo"
+  | "Estudios"
+  | "Dinero"
+  | "Relaciones"
+  | "Proyectos"
+  | "Mente";
+
+export const AREAS: Area[] = [
+  "Salud",
+  "Trabajo",
+  "Estudios",
+  "Dinero",
+  "Relaciones",
+  "Proyectos",
+  "Mente",
+];
+
+export const AREA_LABEL: Record<Area, string> = {
+  Salud: "Salud",
+  Trabajo: "Trabajo",
+  Estudios: "Estudios",
+  Dinero: "Dinero",
+  Relaciones: "Relaciones",
+  Proyectos: "Proyectos personales",
+  Mente: "Mente y emociones",
+};
+
+export type PromptKind =
+  | "score"
+  | "areas"
+  | "goal"
+  | "minutes"
+  | "normal_day"
+  | "priority"
+  | "done";
+
+export interface StateDto {
+  prompt: { kind: PromptKind; area: Area | null; text: string };
+  answers: number;
+  areas: Area[];
+  done: boolean;
+  profile: {
+    check_in: number;
+    areas: Area[];
+    goals: { area: Area; text: string }[];
+    daily_minutes: number;
+    normal_day: string;
+    priority: Area;
+  } | null;
+  plan: {
+    goals: { area: Area; text: string; first_step: string; is_priority: boolean }[];
+    today: string[];
+  } | null;
+}
+
+export type AnswerInput =
+  | { type: "score"; value: number }
+  | { type: "areas"; areas: Area[] }
+  | { type: "text"; value: string }
+  | { type: "minutes"; value: number }
+  | { type: "area"; area: Area };
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(body.error ?? "Error inesperado");
+  }
+  return (await res.json()) as T;
+}
+
+export const getInterview = () => request<StateDto>("/api/interview");
+
+export const answerInterview = (answer: AnswerInput) =>
+  request<StateDto>("/api/interview/answer", {
+    method: "POST",
+    body: JSON.stringify(answer),
+  });
+
+export const resetInterview = () =>
+  request<StateDto>("/api/interview/reset", { method: "POST" });
+
+export const editGoal = (area: Area, text: string) =>
+  request<StateDto>("/api/profile/goal", {
+    method: "POST",
+    body: JSON.stringify({ area, text }),
+  });
+
+export const editMinutes = (minutes: number) =>
+  request<StateDto>("/api/profile/minutes", {
+    method: "POST",
+    body: JSON.stringify({ minutes }),
+  });
