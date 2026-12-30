@@ -2,12 +2,12 @@
 //!
 //! Single user, single machine, no accounts and no paid services (S1).
 
-use atlas_core::{Area, Answer, Interview, Plan, Profile, PromptKind};
+use atlas_core::{classify, Area, Answer, CaptureKind, Interview, Plan, Profile, PromptKind};
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,20 @@ struct GoalEdit {
 }
 
 #[derive(Deserialize)]
+struct NewCapture {
+    text: String,
+}
+
+#[derive(Serialize)]
+struct CaptureDto {
+    id: i64,
+    kind: CaptureKind,
+    text: String,
+    amount: Option<f64>,
+    created_at: i64,
+}
+
+#[derive(Deserialize)]
 struct MinutesEdit {
     minutes: u32,
 }
@@ -110,6 +124,12 @@ impl IntoResponse for ApiError {
 
 impl From<atlas_core::InterviewError> for ApiError {
     fn from(err: atlas_core::InterviewError) -> Self {
+        ApiError(err.to_string())
+    }
+}
+
+impl From<atlas_core::CaptureError> for ApiError {
+    fn from(err: atlas_core::CaptureError) -> Self {
         ApiError(err.to_string())
     }
 }
@@ -185,13 +205,89 @@ async fn post_minutes(
     Ok(state_response(&iv))
 }
 
+fn list_captures(db: &Db) -> Result<Vec<CaptureDto>, ApiError> {
+    let conn = db.lock().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, text, amount, created_at FROM captures \
+             ORDER BY id DESC LIMIT 200",
+        )
+        .map_err(|e| ApiError(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let kind: String = row.get(1)?;
+            let kind = match kind.as_str() {
+                "Tarea" => CaptureKind::Tarea,
+                "Recordatorio" => CaptureKind::Recordatorio,
+                "Gasto" => CaptureKind::Gasto,
+                _ => CaptureKind::Idea,
+            };
+            Ok(CaptureDto {
+                id: row.get(0)?,
+                kind,
+                text: row.get(2)?,
+                amount: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|e| ApiError(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| ApiError(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+async fn get_captures(State(state): State<AppState>) -> Result<Json<Vec<CaptureDto>>, ApiError> {
+    Ok(Json(list_captures(&state.db)?))
+}
+
+async fn post_capture(
+    State(state): State<AppState>,
+    Json(body): Json<NewCapture>,
+) -> Result<Json<Vec<CaptureDto>>, ApiError> {
+    let capture = classify(&body.text)?;
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO captures (kind, text, amount, created_at) \
+             VALUES (?1, ?2, ?3, unixepoch())",
+            rusqlite::params![
+                capture.kind.label(),
+                capture.text,
+                capture.amount
+            ],
+        )
+        .map_err(|e| ApiError(e.to_string()))?;
+    }
+    Ok(Json(list_captures(&state.db)?))
+}
+
+async fn delete_capture(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<CaptureDto>>, ApiError> {
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute("DELETE FROM captures WHERE id = ?1", [id])
+            .map_err(|e| ApiError(e.to_string()))?;
+    }
+    Ok(Json(list_captures(&state.db)?))
+}
+
 fn open_db(path: &str) -> rusqlite::Connection {
     let conn = rusqlite::Connection::open(path).expect("cannot open the ATLAS database");
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, json TEXT NOT NULL)",
-        [],
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS captures (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             kind TEXT NOT NULL,
+             text TEXT NOT NULL,
+             amount REAL,
+             created_at INTEGER NOT NULL
+         );",
     )
-    .expect("cannot create the state table");
+    .expect("cannot create the ATLAS tables");
     conn
 }
 
@@ -202,7 +298,9 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/interview/answer", post(post_answer))
         .route("/interview/reset", post(post_reset))
         .route("/profile/goal", post(post_goal))
-        .route("/profile/minutes", post(post_minutes));
+        .route("/profile/minutes", post(post_minutes))
+        .route("/captures", get(get_captures).post(post_capture))
+        .route("/captures/{id}", delete(delete_capture));
 
     let index = ServeFile::new(format!("{web_dir}/index.html"));
     let static_files = ServeDir::new(web_dir).fallback(index);
