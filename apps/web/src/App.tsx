@@ -1,26 +1,44 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AREAS,
   AREA_LABEL,
+  addCapture,
   answerInterview,
   editGoal,
   editMinutes,
+  getCaptures,
   getInterview,
+  removeCapture,
   resetInterview,
   type Area,
   type AnswerInput,
+  type CaptureDto,
   type StateDto,
 } from "./api";
 
+const AREA_INDEX: Record<Area, string> = {
+  Salud: "01",
+  Trabajo: "02",
+  Estudios: "03",
+  Dinero: "04",
+  Relaciones: "05",
+  Proyectos: "06",
+  Mente: "07",
+};
+
 export default function App() {
   const [state, setState] = useState<StateDto | null>(null);
+  const [captures, setCaptures] = useState<CaptureDto[]>([]);
+  const [sheetOpen, setSheetOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(() => new Date());
 
   useEffect(() => {
-    getInterview()
-      .then(setState)
-      .catch((e) => setError(e.message));
+    getInterview().then(setState).catch((e) => setError(e.message));
+    getCaptures().then(setCaptures).catch(() => {});
+    const id = setInterval(() => setNow(new Date()), 30_000);
+    return () => clearInterval(id);
   }, []);
 
   const send = useCallback(async (answer: AnswerInput) => {
@@ -48,7 +66,7 @@ export default function App() {
     return (
       <div className="app">
         <div className="core-wrap">
-          <CoreOrb state="thinking" />
+          <Core mode="thinking" />
         </div>
         {error && <p className="error">{error}</p>}
       </div>
@@ -59,27 +77,28 @@ export default function App() {
 
   return (
     <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-name">Atlas</span>
-          <span className="brand-sub">tu mapa personal</span>
-        </div>
-        {done && (
-          <button className="ghost-btn" onClick={restart} disabled={busy}>
-            Empezar de nuevo
-          </button>
-        )}
-      </header>
+      <TopBar
+        now={now}
+        done={done}
+        onRestart={restart}
+        onCapture={() => setSheetOpen(true)}
+        busy={busy}
+      />
 
       <div className="core-wrap">
-        <CoreOrb state={busy ? "thinking" : done ? "done" : "idle"} />
+        <Core mode={busy ? "thinking" : done ? "done" : "idle"} />
       </div>
 
       {done && state.plan && state.profile ? (
-        <PlanView state={state} onRefresh={setState} />
+        <PlanView
+          state={state}
+          captures={captures}
+          onRefresh={setState}
+          onDrop={(id) => removeCapture(id).then(setCaptures)}
+        />
       ) : (
         <div className="convo fade-in" key={state.answers}>
-          <span className="progress">
+          <span className="step-index">
             {state.answers === 0 ? "Primer contacto" : `Paso ${state.answers + 1}`}
           </span>
           <p className="say">{state.prompt.text}</p>
@@ -88,17 +107,113 @@ export default function App() {
       )}
 
       {error && <p className="error">{error}</p>}
+
+      {done && (
+        <Dock count={captures.length} onOpen={() => setSheetOpen(true)} />
+      )}
+
+      {sheetOpen && (
+        <CaptureSheet
+          captures={captures}
+          onChange={setCaptures}
+          onClose={() => setSheetOpen(false)}
+        />
+      )}
     </div>
   );
 }
 
-function CoreOrb({ state }: { state: "idle" | "thinking" | "done" }) {
+/* ---------- chrome ---------- */
+
+function TopBar({
+  now,
+  done,
+  onRestart,
+  onCapture,
+  busy,
+}: {
+  now: Date;
+  done: boolean;
+  onRestart: () => void;
+  onCapture: () => void;
+  busy: boolean;
+}) {
+  const clock = now.toLocaleTimeString("es-AR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
   return (
-    <div className={`core ${state === "idle" ? "" : state}`}>
+    <header className="topbar">
+      <div className="brand">
+        <span className="brand-name">Atlas</span>
+        <span className="brand-sub">mapa personal</span>
+      </div>
+      <div className="readout">
+        <div>
+          <b>{clock}</b> · {done ? "plan listo" : "entrevista"}
+        </div>
+        <div>
+          {done && !busy ? (
+            <button className="text-action" onClick={onRestart}>
+              Empezar de nuevo
+            </button>
+          ) : done ? (
+            <span>local · sin nube</span>
+          ) : (
+            <button className="text-action" onClick={onCapture}>
+              + anotar
+            </button>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}
+
+function Core({ mode }: { mode: "idle" | "thinking" | "done" }) {
+  const ticks = useMemo(
+    () =>
+      Array.from({ length: 36 }, (_, i) => {
+        const angle = (i * 10 * Math.PI) / 180;
+        const major = i % 3 === 0;
+        const inner = major ? 80 : 84;
+        return {
+          x1: 120 + Math.cos(angle) * inner,
+          y1: 120 + Math.sin(angle) * inner,
+          x2: 120 + Math.cos(angle) * 91,
+          y2: 120 + Math.sin(angle) * 91,
+          major,
+        };
+      }),
+    [],
+  );
+
+  return (
+    <div className={`core ${mode === "idle" ? "" : mode}`}>
+      <svg className="core-rings" viewBox="0 0 240 240" aria-hidden="true">
+        <circle cx="120" cy="120" r="70" className="ring ring-inner" />
+        <circle cx="120" cy="120" r="96" className="ring" />
+        <g className="core-spin">
+          {ticks.map((t, i) => (
+            <line
+              key={i}
+              x1={t.x1}
+              y1={t.y1}
+              x2={t.x2}
+              y2={t.y2}
+              className={t.major ? "tick tick-major" : "tick"}
+            />
+          ))}
+          <circle cx="120" cy="24" r="2" fill="var(--gold)" opacity="0.8" />
+        </g>
+      </svg>
       <div className="core-orb" />
     </div>
   );
 }
+
+/* ---------- interview ---------- */
 
 function AnswerForm({
   state,
@@ -118,7 +233,7 @@ function AnswerForm({
           {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
             <button
               key={n}
-              className="chip"
+              className="tile"
               disabled={busy}
               onClick={() => onAnswer({ type: "score", value: n })}
             >
@@ -146,14 +261,15 @@ function AnswerForm({
   if (kind === "priority") {
     return (
       <div className="answers">
-        <div className="chips">
+        <div className="tiles">
           {state.areas.map((area) => (
             <button
               key={area}
-              className="chip"
+              className="tile"
               disabled={busy}
               onClick={() => onAnswer({ type: "area", area })}
             >
+              <span className="tile-index">{AREA_INDEX[area]}</span>
               {AREA_LABEL[area]}
             </button>
           ))}
@@ -180,20 +296,21 @@ function AreasPicker({
 
   return (
     <div className="answers">
-      <div className="chips">
+      <div className="tiles">
         {AREAS.map((area) => (
           <button
             key={area}
-            className="chip"
+            className="tile"
             aria-pressed={picked.includes(area)}
             onClick={() => toggle(area)}
           >
+            <span className="tile-index">{AREA_INDEX[area]}</span>
             {AREA_LABEL[area]}
           </button>
         ))}
       </div>
       <button
-        className="primary"
+        className="accept"
         disabled={busy || picked.length === 0}
         onClick={() => onAnswer({ type: "areas", areas: picked })}
       >
@@ -227,7 +344,7 @@ function TextAnswer({
         placeholder={placeholder}
         onChange={(e) => setText(e.target.value)}
       />
-      <button className="primary" disabled={busy || !text.trim()} onClick={submit}>
+      <button className="accept" disabled={busy || !text.trim()} onClick={submit}>
         Seguir
       </button>
     </div>
@@ -244,20 +361,20 @@ function MinutesAnswer({
   const [minutes, setMinutes] = useState(30);
   return (
     <div className="answers">
-      <div className="chips">
+      <div className="scale">
         {[15, 20, 30, 45, 60, 90].map((n) => (
           <button
             key={n}
-            className="chip"
+            className="tile"
             aria-pressed={minutes === n}
             onClick={() => setMinutes(n)}
           >
-            {n} min
+            {n}
           </button>
         ))}
       </div>
       <button
-        className="primary"
+        className="accept"
         disabled={busy}
         onClick={() => onAnswer({ type: "minutes", value: minutes })}
       >
@@ -267,12 +384,18 @@ function MinutesAnswer({
   );
 }
 
+/* ---------- plan ---------- */
+
 function PlanView({
   state,
+  captures,
   onRefresh,
+  onDrop,
 }: {
   state: StateDto;
+  captures: CaptureDto[];
   onRefresh: (s: StateDto) => void;
+  onDrop: (id: number) => void;
 }) {
   const plan = state.plan!;
   const profile = state.profile!;
@@ -302,9 +425,9 @@ function PlanView({
 
   return (
     <div className="plan fade-in">
-      <section>
+      <section className="section">
         <div className="section-label">Tu día de hoy</div>
-        <div className="card">
+        <div className="panel">
           <ol className="today-list">
             {plan.today.map((item, i) => (
               <li key={i}>{item}</li>
@@ -313,65 +436,70 @@ function PlanView({
         </div>
       </section>
 
-      <section>
+      <section className="section">
         <div className="section-label">Tus metas del año</div>
-        {plan.goals.map((goal) => (
-          <div className="card goal" key={goal.area}>
-            <div className="goal-head">
-              <span className="goal-area">{AREA_LABEL[goal.area]}</span>
-              {goal.is_priority && <span className="badge">Prioridad</span>}
-            </div>
-            {editing === goal.area ? (
-              <div className="edit-row">
-                <input
-                  autoFocus
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                />
-                <button
-                  className="chip"
-                  disabled={busy || !draft.trim()}
-                  onClick={() => saveGoal(goal.area)}
-                >
-                  Guardar
-                </button>
+        <div className="goals">
+          {plan.goals.map((goal) => (
+            <div className={`goal ${goal.is_priority ? "is-priority" : ""}`} key={goal.area}>
+              <div className="goal-head">
+                <span className="goal-area">
+                  {AREA_INDEX[goal.area]} · {AREA_LABEL[goal.area]}
+                </span>
+                {goal.is_priority && <span className="badge">Prioridad</span>}
               </div>
-            ) : (
-              <>
-                <p className="goal-text">{goal.text}</p>
-                <p className="goal-step">{goal.first_step}</p>
-                <button
-                  className="link-btn"
-                  onClick={() => {
-                    setEditing(goal.area);
-                    setDraft(goal.text);
-                  }}
-                >
-                  Editar
-                </button>
-              </>
-            )}
-          </div>
-        ))}
+              {editing === goal.area ? (
+                <div className="edit-row">
+                  <input
+                    autoFocus
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                  />
+                  <button
+                    className="accept"
+                    style={{ width: "auto", padding: "0 14px" }}
+                    disabled={busy || !draft.trim()}
+                    onClick={() => saveGoal(goal.area)}
+                  >
+                    OK
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <p className="goal-text">{goal.text}</p>
+                  <p className="goal-step">{goal.first_step}</p>
+                  <button
+                    className="link-btn"
+                    onClick={() => {
+                      setEditing(goal.area);
+                      setDraft(goal.text);
+                    }}
+                  >
+                    Editar
+                  </button>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
       </section>
 
-      <section>
+      <section className="section">
         <div className="section-label">Tu evolución</div>
-        <div className="stats">
-          <div className="stat">
-            <div className="stat-value">{profile.check_in}/10</div>
-            <div className="stat-label">Hoy</div>
+        <div className="readings">
+          <div className="reading">
+            <div className="reading-value">{profile.check_in}/10</div>
+            <div className="reading-label">Hoy</div>
           </div>
-          <div className="stat">
-            <div className="stat-value">{plan.goals.length}</div>
-            <div className="stat-label">Áreas</div>
+          <div className="reading">
+            <div className="reading-value">{plan.goals.length}</div>
+            <div className="reading-label">Áreas</div>
           </div>
-          <div className="stat">
-            <div className="stat-value">{profile.daily_minutes}</div>
-            <div className="stat-label">Min/día</div>
+          <div className="reading">
+            <div className="reading-value">{profile.daily_minutes}</div>
+            <div className="reading-label">Min/día</div>
           </div>
         </div>
-        <div className="card" style={{ marginTop: 12 }}>
+        <div className="panel" style={{ marginTop: 12 }}>
           <div className="edit-row">
             <input
               type="number"
@@ -380,12 +508,197 @@ function PlanView({
               value={minutes}
               onChange={(e) => setMinutes(Number(e.target.value))}
             />
-            <button className="chip" disabled={busy} onClick={saveMinutes}>
-              Cambiar minutos
+            <button
+              className="accept"
+              style={{ width: "auto", padding: "0 16px" }}
+              disabled={busy}
+              onClick={saveMinutes}
+            >
+              Cambiar
             </button>
           </div>
         </div>
       </section>
+
+      <section className="section">
+        <div className="section-label">Lo que soltaste</div>
+        {captures.length === 0 ? (
+          <p className="empty-note">Todavía nada. Anotá lo que se te cruce abajo.</p>
+        ) : (
+          <CaptureList captures={captures} onDrop={onDrop} />
+        )}
+      </section>
+    </div>
+  );
+}
+
+/* ---------- captures ---------- */
+
+function kindClass(kind: string) {
+  return `capture-kind k-${kind.toLowerCase()}`;
+}
+
+function CaptureList({
+  captures,
+  onDrop,
+}: {
+  captures: CaptureDto[];
+  onDrop: (id: number) => void;
+}) {
+  return (
+    <div className="capture-list">
+      {captures.map((c) => (
+        <div className="capture-item" key={c.id}>
+          <span className={kindClass(c.kind)}>{c.kind}</span>
+          <span className="capture-text">{c.text}</span>
+          <span style={{ display: "flex", gap: 10, alignItems: "baseline" }}>
+            {c.amount != null && (
+              <span className="capture-amount">
+                {c.amount.toLocaleString("es-AR")}
+              </span>
+            )}
+            <button
+              className="capture-drop"
+              title="Descartar"
+              onClick={() => onDrop(c.id)}
+            >
+              ✕
+            </button>
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Dock({ count, onOpen }: { count: number; onOpen: () => void }) {
+  return (
+    <div className="dock">
+      <div className="dock-inner">
+        <button className="dock-btn" onClick={onOpen}>
+          <span>+ Anotar algo</span>
+          {count > 0 && <span className="dock-count">{count}</span>}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function CaptureSheet({
+  captures,
+  onChange,
+  onClose,
+}: {
+  captures: CaptureDto[];
+  onChange: (c: CaptureDto[]) => void;
+  onClose: () => void;
+}) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const recognitionRef = useRef<unknown>(null);
+
+  const save = async () => {
+    if (!text.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onChange(await addCapture(text.trim()));
+      setText("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Error inesperado");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const dictate = () => {
+    const w = window as unknown as {
+      speechSynthesis?: unknown;
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        start: () => void;
+        stop: () => void;
+        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onend: () => void;
+        onerror: () => void;
+      };
+    };
+    const Engine = w.webkitSpeechRecognition;
+    if (!Engine) {
+      setError("Este navegador no permite dictar. Escribilo.");
+      return;
+    }
+    if (listening) {
+      (recognitionRef.current as { stop?: () => void } | null)?.stop?.();
+      setListening(false);
+      return;
+    }
+    const rec = new Engine();
+    rec.lang = "es-AR";
+    rec.continuous = false;
+    rec.interimResults = false;
+    rec.onresult = (e) => {
+      const transcript = e.results[0][0].transcript;
+      setText((prev) => (prev ? `${prev} ${transcript}` : transcript));
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => {
+      setListening(false);
+      setError("No pude escucharte. Probá de nuevo.");
+    };
+    recognitionRef.current = rec;
+    setListening(true);
+    setError(null);
+    rec.start();
+  };
+
+  return (
+    <div className="sheet-backdrop" onClick={onClose}>
+      <div className="sheet" onClick={(e) => e.stopPropagation()}>
+        <div className="sheet-head">
+          <h2 className="sheet-title">Anotar algo</h2>
+          <button className="link-btn" onClick={onClose}>
+            Cerrar
+          </button>
+        </div>
+
+        <textarea
+          rows={3}
+          autoFocus
+          value={text}
+          placeholder="Una idea, algo que tenés que hacer, un recordatorio, lo que gastaste…"
+          onChange={(e) => setText(e.target.value)}
+        />
+
+        <div className="edit-row" style={{ marginTop: 12 }}>
+          <button className="accept" disabled={busy || !text.trim()} onClick={save}>
+            Guardar
+          </button>
+          <button
+            className={`mic-btn ${listening ? "is-live" : ""}`}
+            onClick={dictate}
+            title="Dictar"
+          >
+            {listening ? "Escuchando" : "Dictar"}
+          </button>
+        </div>
+
+        {error && (
+          <p className="error" style={{ marginTop: 10 }}>
+            {error}
+          </p>
+        )}
+
+        <p className="empty-note">
+          ATLAS lo clasifica solo: idea, tarea, recordatorio o gasto.
+        </p>
+
+        <CaptureList captures={captures} onDrop={(id) => removeCapture(id).then(onChange)} />
+      </div>
     </div>
   );
 }

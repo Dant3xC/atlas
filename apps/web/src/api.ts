@@ -96,3 +96,24 @@ export const editMinutes = (minutes: number) =>
     method: "POST",
     body: JSON.stringify({ minutes }),
   });
+
+export type CaptureKind = "Idea" | "Tarea" | "Recordatorio" | "Gasto";
+
+export interface CaptureDto {
+  id: number;
+  kind: CaptureKind;
+  text: string;
+  amount: number | null;
+  created_at: number;
+}
+
+export const getCaptures = () => request<CaptureDto[]>("/api/captures");
+
+export const addCapture = (text: string) =>
+  request<CaptureDto[]>("/api/captures", {
+    method: "POST",
+    body: JSON.stringify({ text }),
+  });
+
+export const removeCapture = (id: number) =>
+  request<CaptureDto[]>(`/api/captures/${id}`, { method: "DELETE" });
