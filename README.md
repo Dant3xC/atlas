@@ -12,6 +12,9 @@ conversando, arma tu perfil y de ahí sale tu primer plan.
   paso concreto por área y "Tu día de hoy" con tres prioridades.
 - **Todo editable**: podés reescribir cualquier meta y cambiar tus minutos
   diarios; el plan se recalcula.
+- **Captura instantánea**: un botón para soltar lo que se te cruce; ATLAS lo
+  clasifica solo en idea, tarea, recordatorio o gasto (con monto) y lo guarda.
+  Se puede dictar por micrófono en navegadores que lo soportan.
 
 Funciona **sin internet, sin cuentas, sin API keys y sin costo**. Toda la lógica
 corre en Rust (`crates/atlas-core`) y los datos viven en un SQLite local
