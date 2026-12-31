@@ -13,6 +13,7 @@ pub use capture::{classify, Capture, CaptureError, CaptureKind};
 mod day;
 pub use day::{streak, DayEntry, DayError, DayItem};
 
+pub mod markdown;
 /// The areas of life ATLAS can work on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Area {

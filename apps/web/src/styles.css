@@ -870,6 +870,15 @@ input::placeholder {
   color: var(--gold-lit);
 }
 
+.export-paths {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--dim);
+  word-break: break-all;
+}
+
 .fade-in {
   animation: fade 0.45s ease both;
 }

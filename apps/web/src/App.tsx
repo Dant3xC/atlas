@@ -6,6 +6,7 @@ import {
   answerInterview,
   editGoal,
   editMinutes,
+  exportVault,
   getCaptures,
   getInterview,
   getToday,
@@ -18,6 +19,7 @@ import {
   type AnswerInput,
   type CaptureDto,
   type DayDto,
+  type ExportDto,
   type StateDto,
 } from "./api";
 
@@ -427,6 +429,9 @@ function PlanView({
   const [todayBusy, setTodayBusy] = useState(false);
   const [todayError, setTodayError] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState(today?.note ?? "");
+  const [exporting, setExporting] = useState(false);
+  const [exported, setExported] = useState<ExportDto | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   useEffect(() => {
     setNoteDraft(today?.note ?? "");
@@ -460,6 +465,18 @@ function PlanView({
       setTodayError(e instanceof Error ? e.message : "Error inesperado");
     } finally {
       setTodayBusy(false);
+    }
+  };
+
+  const runExport = async () => {
+    setExporting(true);
+    setExportError(null);
+    try {
+      setExported(await exportVault());
+    } catch (e) {
+      setExportError(e instanceof Error ? e.message : "Error inesperado");
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -620,6 +637,38 @@ function PlanView({
               Cambiar
             </button>
           </div>
+        </div>
+      </section>
+
+      <section className="section">
+        <div className="section-label">Obsidian</div>
+        <div className="panel">
+          <p className="empty-note">
+            Exporta tus días, áreas y capturas como notas Markdown a tu carpeta local.
+          </p>
+          <button
+            className="accept"
+            disabled={exporting}
+            onClick={runExport}
+            style={{ marginTop: 10 }}
+          >
+            {exporting ? "Exportando…" : "Exportar a Obsidian"}
+          </button>
+          {exported && (
+            <div style={{ marginTop: 12 }}>
+              <p className="empty-note">
+                {exported.days} {exported.days === 1 ? "día" : "días"} · {exported.areas}{" "}
+                {exported.areas === 1 ? "área" : "áreas"} · {exported.captures}{" "}
+                capturas
+              </p>
+              <ul className="export-paths">
+                {exported.paths.map((path) => (
+                  <li key={path}>{path}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {exportError && <p className="error">{exportError}</p>}
         </div>
       </section>
 

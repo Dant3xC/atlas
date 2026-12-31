@@ -3,7 +3,8 @@
 //! Single user, single machine, no accounts and no paid services (S1).
 
 use atlas_core::{
-    classify, streak, Area, Answer, CaptureKind, DayEntry, DayError, DayItem, Interview, Plan,
+    classify, markdown::{render_area, render_captures, render_day},
+    streak, Area, Answer, Capture, CaptureKind, DayEntry, DayError, DayItem, Interview, Plan,
     Profile, PromptKind,
 };
 use axum::{
@@ -14,6 +15,8 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -144,6 +147,14 @@ impl DayDto {
             streak,
         }
     }
+}
+
+#[derive(Serialize)]
+struct ExportDto {
+    paths: Vec<String>,
+    days: usize,
+    areas: usize,
+    captures: usize,
 }
 
 #[derive(Deserialize)]
@@ -460,6 +471,80 @@ async fn post_note(
     day_response(&state.db, day)
 }
 
+fn write_vault_file(vault: &FsPath, relative: &str, content: &str) -> Result<String, ApiError> {
+    let target = vault.join(relative);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| ApiError(e.to_string()))?;
+    }
+    fs::write(&target, content).map_err(|e| ApiError(e.to_string()))?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+async fn post_export(State(state): State<AppState>) -> Result<Json<ExportDto>, ApiError> {
+    let iv = load(&state.db);
+    let profile = iv.profile();
+    let plan = iv.plan();
+    let mut days = {
+        let conn = state.db.lock().unwrap();
+        list_days(&conn)?
+    };
+    days.sort_by(|a, b| a.date.cmp(&b.date));
+    let captures: Vec<Capture> = list_captures(&state.db)?
+        .into_iter()
+        .map(|c| Capture {
+            kind: c.kind,
+            text: c.text,
+            amount: c.amount,
+        })
+        .collect();
+    let chosen_areas = profile
+        .as_ref()
+        .map(|p| p.areas.clone())
+        .unwrap_or_default();
+    let vault_env = std::env::var("ATLAS_VAULT").unwrap_or_else(|_| "data/vault".to_string());
+    let vault = PathBuf::from(vault_env);
+
+    let mut paths = Vec::new();
+    let mut day_count = 0;
+    for day in days.iter().filter(|d| !d.date.is_empty()) {
+        let content = render_day(day, &chosen_areas);
+        paths.push(write_vault_file(
+            &vault,
+            &format!("diario/{}.md", day.date),
+            &content,
+        )?);
+        day_count += 1;
+    }
+
+    let mut area_count = 0;
+    for area in &chosen_areas {
+        let goal = plan
+            .as_ref()
+            .and_then(|p| p.goals.iter().find(|g| g.area == *area))
+            .map(|g| g.text.as_str());
+        let content = render_area(*area, goal, &days);
+        paths.push(write_vault_file(
+            &vault,
+            &format!("areas/{}.md", area.label()),
+            &content,
+        )?);
+        area_count += 1;
+    }
+
+    paths.push(write_vault_file(
+        &vault,
+        "capturas.md",
+        &render_captures(&captures),
+    )?);
+
+    Ok(Json(ExportDto {
+        paths,
+        days: day_count,
+        areas: area_count,
+        captures: captures.len(),
+    }))
+}
+
 fn router(state: AppState, web_dir: &str) -> Router {
     let api = Router::new()
         .route("/health", get(health))
@@ -473,7 +558,8 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/today", get(get_today))
         .route("/today/toggle", post(post_toggle))
         .route("/today/mood", post(post_mood))
-        .route("/today/note", post(post_note));
+        .route("/today/note", post(post_note))
+        .route("/export", post(post_export));
 
     let index = ServeFile::new(format!("{web_dir}/index.html"));
     let static_files = ServeDir::new(web_dir).fallback(index);

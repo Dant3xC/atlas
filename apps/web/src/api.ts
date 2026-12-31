@@ -153,3 +153,13 @@ export const setTodayNote = (note: string) =>
     method: "POST",
     body: JSON.stringify({ note }),
   });
+
+export interface ExportDto {
+  paths: string[];
+  days: number;
+  areas: number;
+  captures: number;
+}
+
+export const exportVault = () =>
+  request<ExportDto>("/api/export", { method: "POST" });
