@@ -117,3 +117,39 @@ export const addCapture = (text: string) =>
 
 export const removeCapture = (id: number) =>
   request<CaptureDto[]>(`/api/captures/${id}`, { method: "DELETE" });
+
+export interface DayItem {
+  text: string;
+  done: boolean;
+}
+
+export interface DayDto {
+  date: string;
+  items: DayItem[];
+  mood: number | null;
+  note: string | null;
+  done_count: number;
+  total: number;
+  closed: boolean;
+  streak: number;
+}
+
+export const getToday = () => request<DayDto>("/api/today");
+
+export const toggleTodayItem = (index: number) =>
+  request<DayDto>("/api/today/toggle", {
+    method: "POST",
+    body: JSON.stringify({ index }),
+  });
+
+export const setTodayMood = (mood: number) =>
+  request<DayDto>("/api/today/mood", {
+    method: "POST",
+    body: JSON.stringify({ mood }),
+  });
+
+export const setTodayNote = (note: string) =>
+  request<DayDto>("/api/today/note", {
+    method: "POST",
+    body: JSON.stringify({ note }),
+  });

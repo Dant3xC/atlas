@@ -8,11 +8,16 @@ import {
   editMinutes,
   getCaptures,
   getInterview,
+  getToday,
   removeCapture,
   resetInterview,
+  setTodayMood,
+  setTodayNote,
+  toggleTodayItem,
   type Area,
   type AnswerInput,
   type CaptureDto,
+  type DayDto,
   type StateDto,
 } from "./api";
 
@@ -29,6 +34,7 @@ const AREA_INDEX: Record<Area, string> = {
 export default function App() {
   const [state, setState] = useState<StateDto | null>(null);
   const [captures, setCaptures] = useState<CaptureDto[]>([]);
+  const [today, setToday] = useState<DayDto | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,6 +68,15 @@ export default function App() {
     }
   }, []);
 
+  const isDone = state?.done === true;
+  useEffect(() => {
+    if (!isDone) {
+      setToday(null);
+      return;
+    }
+    getToday().then(setToday).catch((e) => setError(e.message));
+  }, [isDone]);
+
   if (!state) {
     return (
       <div className="app">
@@ -92,8 +107,10 @@ export default function App() {
       {done && state.plan && state.profile ? (
         <PlanView
           state={state}
+          today={today}
           captures={captures}
           onRefresh={setState}
+          onToday={setToday}
           onDrop={(id) => removeCapture(id).then(setCaptures)}
         />
       ) : (
@@ -388,13 +405,17 @@ function MinutesAnswer({
 
 function PlanView({
   state,
+  today,
   captures,
   onRefresh,
+  onToday,
   onDrop,
 }: {
   state: StateDto;
+  today: DayDto | null;
   captures: CaptureDto[];
   onRefresh: (s: StateDto) => void;
+  onToday: (day: DayDto) => void;
   onDrop: (id: number) => void;
 }) {
   const plan = state.plan!;
@@ -403,6 +424,13 @@ function PlanView({
   const [draft, setDraft] = useState("");
   const [minutes, setMinutes] = useState(profile.daily_minutes);
   const [busy, setBusy] = useState(false);
+  const [todayBusy, setTodayBusy] = useState(false);
+  const [todayError, setTodayError] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState(today?.note ?? "");
+
+  useEffect(() => {
+    setNoteDraft(today?.note ?? "");
+  }, [today?.note]);
 
   const saveGoal = async (area: Area) => {
     setBusy(true);
@@ -423,17 +451,88 @@ function PlanView({
     }
   };
 
+  const runToday = async (action: () => Promise<DayDto>) => {
+    setTodayBusy(true);
+    setTodayError(null);
+    try {
+      onToday(await action());
+    } catch (e) {
+      setTodayError(e instanceof Error ? e.message : "Error inesperado");
+    } finally {
+      setTodayBusy(false);
+    }
+  };
+
   return (
     <div className="plan fade-in">
       <section className="section">
         <div className="section-label">Tu día de hoy</div>
-        <div className="panel">
-          <ol className="today-list">
-            {plan.today.map((item, i) => (
-              <li key={i}>{item}</li>
-            ))}
-          </ol>
-        </div>
+        {today ? (
+          <>
+            <div className="panel">
+              <div className="today-head">
+                <span className="today-progress">
+                  {today.done_count}/{today.total}
+                </span>
+                {today.closed && <span className="badge">Día cerrado</span>}
+              </div>
+              <div className="today-items">
+                {today.items.map((item, i) => (
+                  <button
+                    key={i}
+                    className={`today-item ${item.done ? "is-done" : ""}`}
+                    aria-pressed={item.done}
+                    disabled={todayBusy}
+                    onClick={() => runToday(() => toggleTodayItem(i))}
+                  >
+                    <span className="today-check" aria-hidden="true">
+                      {item.done ? "✓" : String(i + 1).padStart(2, "0")}
+                    </span>
+                    <span className="today-text">{item.text}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="panel today-reading">
+              <div className="today-reading-label">¿Cómo te fue?</div>
+              <div className="scale">
+                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                  <button
+                    key={n}
+                    className="tile"
+                    aria-pressed={today.mood === n}
+                    disabled={todayBusy}
+                    onClick={() => runToday(() => setTodayMood(n))}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
+              {today.mood != null && (
+                <p className="empty-note">Día cerrado con {today.mood}/10.</p>
+              )}
+              <textarea
+                rows={2}
+                value={noteDraft}
+                placeholder="Una nota de tu día (opcional)"
+                onChange={(e) => setNoteDraft(e.target.value)}
+              />
+              <button
+                className="accept"
+                disabled={todayBusy}
+                onClick={() => runToday(() => setTodayNote(noteDraft))}
+              >
+                Guardar nota
+              </button>
+              {todayError && <p className="error">{todayError}</p>}
+            </div>
+          </>
+        ) : (
+          <div className="panel">
+            <p className="empty-note">Cargando tu día…</p>
+          </div>
+        )}
       </section>
 
       <section className="section">
@@ -497,6 +596,10 @@ function PlanView({
           <div className="reading">
             <div className="reading-value">{profile.daily_minutes}</div>
             <div className="reading-label">Min/día</div>
+          </div>
+          <div className="reading">
+            <div className="reading-value">{today?.streak ?? 0}</div>
+            <div className="reading-label">Racha</div>
           </div>
         </div>
         <div className="panel" style={{ marginTop: 12 }}>

@@ -2,7 +2,10 @@
 //!
 //! Single user, single machine, no accounts and no paid services (S1).
 
-use atlas_core::{classify, Area, Answer, CaptureKind, Interview, Plan, Profile, PromptKind};
+use atlas_core::{
+    classify, streak, Area, Answer, CaptureKind, DayEntry, DayError, DayItem, Interview, Plan,
+    Profile, PromptKind,
+};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -114,6 +117,51 @@ struct MinutesEdit {
     minutes: u32,
 }
 
+#[derive(Serialize)]
+struct DayDto {
+    date: String,
+    items: Vec<DayItem>,
+    mood: Option<u8>,
+    note: Option<String>,
+    done_count: usize,
+    total: usize,
+    closed: bool,
+    streak: usize,
+}
+
+impl DayDto {
+    fn from(day: DayEntry, streak: usize) -> Self {
+        let done_count = day.done_count();
+        let closed = day.is_closed();
+        DayDto {
+            date: day.date,
+            total: day.items.len(),
+            items: day.items,
+            mood: day.mood,
+            note: day.note,
+            done_count,
+            closed,
+            streak,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ToggleInput {
+    index: usize,
+}
+
+#[derive(Deserialize)]
+struct MoodInput {
+    mood: u8,
+}
+
+#[derive(Deserialize)]
+struct NoteInput {
+    #[serde(default)]
+    note: Option<String>,
+}
+
 struct ApiError(String);
 
 impl IntoResponse for ApiError {
@@ -130,6 +178,12 @@ impl From<atlas_core::InterviewError> for ApiError {
 
 impl From<atlas_core::CaptureError> for ApiError {
     fn from(err: atlas_core::CaptureError) -> Self {
+        ApiError(err.to_string())
+    }
+}
+
+impl From<DayError> for ApiError {
+    fn from(err: DayError) -> Self {
         ApiError(err.to_string())
     }
 }
@@ -285,10 +339,125 @@ fn open_db(path: &str) -> rusqlite::Connection {
              text TEXT NOT NULL,
              amount REAL,
              created_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS days (
+             date TEXT PRIMARY KEY,
+             json TEXT NOT NULL
          );",
     )
     .expect("cannot create the ATLAS tables");
     conn
+}
+
+fn today_date(conn: &rusqlite::Connection) -> String {
+    conn.query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))
+        .expect("cannot read the local date")
+}
+
+fn load_day(conn: &rusqlite::Connection, date: &str) -> Result<Option<DayEntry>, ApiError> {
+    let stored: Option<String> = conn
+        .query_row("SELECT json FROM days WHERE date = ?1", [date], |row| {
+            row.get(0)
+        })
+        .ok();
+    match stored {
+        Some(json) => serde_json::from_str::<DayEntry>(&json)
+            .map(Some)
+            .map_err(|e| ApiError(e.to_string())),
+        None => Ok(None),
+    }
+}
+
+fn list_days(conn: &rusqlite::Connection) -> Result<Vec<DayEntry>, ApiError> {
+    let mut stmt = conn
+        .prepare("SELECT json FROM days")
+        .map_err(|e| ApiError(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| ApiError(e.to_string()))?;
+    let mut days = Vec::new();
+    for row in rows {
+        let json = row.map_err(|e| ApiError(e.to_string()))?;
+        if let Ok(day) = serde_json::from_str::<DayEntry>(&json) {
+            days.push(day);
+        }
+    }
+    Ok(days)
+}
+
+fn save_day(db: &Db, day: &DayEntry) -> Result<(), ApiError> {
+    let conn = db.lock().unwrap();
+    let json = serde_json::to_string(day).map_err(|e| ApiError(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO days (date, json) VALUES (?1, ?2) \
+         ON CONFLICT(date) DO UPDATE SET json = excluded.json",
+        rusqlite::params![day.date, json],
+    )
+    .map_err(|e| ApiError(e.to_string()))?;
+    Ok(())
+}
+
+/// The current day, seeded from the current plan the first time it is requested.
+fn get_or_create_today(db: &Db) -> Result<DayEntry, ApiError> {
+    let date = {
+        let conn = db.lock().unwrap();
+        today_date(&conn)
+    };
+    {
+        let conn = db.lock().unwrap();
+        if let Some(day) = load_day(&conn, &date)? {
+            return Ok(day);
+        }
+    }
+    let iv = load(db);
+    let items = iv.plan().map(|plan| plan.today).unwrap_or_default();
+    let day = DayEntry::new(&date, items);
+    save_day(db, &day)?;
+    Ok(day)
+}
+
+fn day_response(db: &Db, day: DayEntry) -> Result<Json<DayDto>, ApiError> {
+    let days = {
+        let conn = db.lock().unwrap();
+        list_days(&conn)?
+    };
+    let streak = streak(&days);
+    Ok(Json(DayDto::from(day, streak)))
+}
+
+async fn get_today(State(state): State<AppState>) -> Result<Json<DayDto>, ApiError> {
+    let day = get_or_create_today(&state.db)?;
+    day_response(&state.db, day)
+}
+
+async fn post_toggle(
+    State(state): State<AppState>,
+    Json(input): Json<ToggleInput>,
+) -> Result<Json<DayDto>, ApiError> {
+    let mut day = get_or_create_today(&state.db)?;
+    day.toggle(input.index)?;
+    save_day(&state.db, &day)?;
+    day_response(&state.db, day)
+}
+
+async fn post_mood(
+    State(state): State<AppState>,
+    Json(input): Json<MoodInput>,
+) -> Result<Json<DayDto>, ApiError> {
+    let mut day = get_or_create_today(&state.db)?;
+    day.set_mood(input.mood)?;
+    save_day(&state.db, &day)?;
+    day_response(&state.db, day)
+}
+
+async fn post_note(
+    State(state): State<AppState>,
+    Json(input): Json<NoteInput>,
+) -> Result<Json<DayDto>, ApiError> {
+    let mut day = get_or_create_today(&state.db)?;
+    day.set_note(input.note.as_deref().unwrap_or(""));
+    save_day(&state.db, &day)?;
+    day_response(&state.db, day)
 }
 
 fn router(state: AppState, web_dir: &str) -> Router {
@@ -300,7 +469,11 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/profile/goal", post(post_goal))
         .route("/profile/minutes", post(post_minutes))
         .route("/captures", get(get_captures).post(post_capture))
-        .route("/captures/{id}", delete(delete_capture));
+        .route("/captures/{id}", delete(delete_capture))
+        .route("/today", get(get_today))
+        .route("/today/toggle", post(post_toggle))
+        .route("/today/mood", post(post_mood))
+        .route("/today/note", post(post_note));
 
     let index = ServeFile::new(format!("{web_dir}/index.html"));
     let static_files = ServeDir::new(web_dir).fallback(index);
