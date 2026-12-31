@@ -25,13 +25,21 @@ went, and see a streak build.
 
 - T7 — `atlas-core`: `DayEntry` + `DayError` + `streak()`; tests already exist
   in `crates/atlas-core/tests/day.rs` and must pass unchanged. Specs: S1, S2,
-  S3.
+  S3. Commit `c8c20c1`.
 - T8 — `atlas-server`: `days` table, `/api/today` plus toggle, mood and note
   endpoints; the day is created from the current plan when first requested.
-  Specs: S1, S2, S4.
+  Specs: S1, S2, S4. Commit `c8c20c1`.
 - T9 — `apps/web`: tappable priorities with progress, the 1–10 reading, the
   note field, and the streak shown in "Tu evolución". Specs: S1, S2, S3.
+  Commit `c8c20c1`.
 
 ## Log
 
 - L20: "dale sigue con eso" (continue with "Tu día de hoy" as a live screen).
+- L21 (evidence): worker RED observed (day tests failed to compile), then
+  `cargo test -p atlas-core` 26/26; `cargo check -p atlas-server` ok; `npm run
+  typecheck` ok. Parent rebuilt server + web and walked the live app: `/api/today`
+  seeded three priorities from the plan, toggle returned `done_count` 1 and
+  streak 1, an unknown index returned 400, mood 8 closed the day; in the browser
+  the panel showed `2/3`, struck-through items and the streak reading as a
+  fourth column in "Tu evolución".
