@@ -4,11 +4,11 @@
 
 use atlas_core::{
     classify, markdown::{render_area, render_captures, render_day},
-    streak, Area, Answer, Capture, CaptureKind, DayEntry, DayError, DayItem, Interview, Plan,
-    Profile, PromptKind,
+    sanitize_query, streak, text_matches, Area, Answer, Capture, CaptureKind, DayEntry, DayError,
+    DayItem, Interview, Plan, Profile, PromptKind,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{delete, get, post},
@@ -173,6 +173,21 @@ struct NoteInput {
     note: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SearchParams {
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Serialize)]
+struct SearchHitDto {
+    kind: &'static str,
+    text: String,
+    source: String,
+    created_at: Option<i64>,
+}
+
+#[derive(Debug)]
 struct ApiError(String);
 
 impl IntoResponse for ApiError {
@@ -354,7 +369,26 @@ fn open_db(path: &str) -> rusqlite::Connection {
          CREATE TABLE IF NOT EXISTS days (
              date TEXT PRIMARY KEY,
              json TEXT NOT NULL
-         );",
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS captures_fts USING fts5(
+             text,
+             content='captures',
+             content_rowid='id',
+             tokenize='unicode61 remove_diacritics 2'
+         );
+         CREATE TRIGGER IF NOT EXISTS captures_ai AFTER INSERT ON captures BEGIN
+             INSERT INTO captures_fts(rowid, text) VALUES (new.id, new.text);
+         END;
+         CREATE TRIGGER IF NOT EXISTS captures_ad AFTER DELETE ON captures BEGIN
+             INSERT INTO captures_fts(captures_fts, rowid, text)
+             VALUES ('delete', old.id, old.text);
+         END;
+         CREATE TRIGGER IF NOT EXISTS captures_au AFTER UPDATE ON captures BEGIN
+             INSERT INTO captures_fts(captures_fts, rowid, text)
+             VALUES ('delete', old.id, old.text);
+             INSERT INTO captures_fts(rowid, text) VALUES (new.id, new.text);
+         END;
+         INSERT INTO captures_fts(captures_fts) VALUES ('rebuild');",
     )
     .expect("cannot create the ATLAS tables");
     conn
@@ -471,6 +505,85 @@ async fn post_note(
     day_response(&state.db, day)
 }
 
+fn search_all(db: &Db, raw_query: &str) -> Result<Vec<SearchHitDto>, ApiError> {
+    let query = sanitize_query(raw_query);
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (mut hits, days) = {
+        let conn = db.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.kind, c.text, c.created_at \
+                 FROM captures_fts f JOIN captures c ON c.id = f.rowid \
+                 WHERE captures_fts MATCH ?1 \
+                 ORDER BY c.created_at DESC, c.id DESC LIMIT 100",
+            )
+            .map_err(|e| ApiError(e.to_string()))?;
+        let rows = stmt
+            .query_map([&query], |row| {
+                Ok(SearchHitDto {
+                    kind: "captura",
+                    text: row.get(1)?,
+                    source: row.get(0)?,
+                    created_at: Some(row.get(2)?),
+                })
+            })
+            .map_err(|e| ApiError(e.to_string()))?;
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row.map_err(|e| ApiError(e.to_string()))?);
+        }
+        let days = list_days(&conn)?;
+        (hits, days)
+    };
+
+    let mut notes: Vec<DayEntry> = days
+        .into_iter()
+        .filter(|day| {
+            day.note
+                .as_deref()
+                .map(|note| text_matches(note, &query))
+                .unwrap_or(false)
+        })
+        .collect();
+    notes.sort_by(|a, b| b.date.cmp(&a.date));
+    for day in notes {
+        if let Some(note) = day.note {
+            hits.push(SearchHitDto {
+                kind: "nota",
+                text: note,
+                source: day.date,
+                created_at: None,
+            });
+        }
+    }
+
+    let iv = load(db);
+    if let Some(plan) = iv.plan() {
+        for goal in plan.goals {
+            if text_matches(&goal.text, &query) {
+                hits.push(SearchHitDto {
+                    kind: "meta",
+                    text: goal.text,
+                    source: goal.area.label().to_string(),
+                    created_at: None,
+                });
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
+async fn get_search(
+    State(state): State<AppState>,
+    Query(params): Query<SearchParams>,
+) -> Result<Json<Vec<SearchHitDto>>, ApiError> {
+    Ok(Json(search_all(&state.db, &params.q)?))
+}
+
 fn write_vault_file(vault: &FsPath, relative: &str, content: &str) -> Result<String, ApiError> {
     let target = vault.join(relative);
     if let Some(parent) = target.parent() {
@@ -559,6 +672,7 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/today/toggle", post(post_toggle))
         .route("/today/mood", post(post_mood))
         .route("/today/note", post(post_note))
+        .route("/search", get(get_search))
         .route("/export", post(post_export));
 
     let index = ServeFile::new(format!("{web_dir}/index.html"));
@@ -597,4 +711,110 @@ async fn main() {
         })
         .await
         .expect("server error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_sqlite_has_fts5() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE docs USING fts5(
+                 text, tokenize = 'unicode61 remove_diacritics 2'
+             );
+             INSERT INTO docs (text) VALUES ('médico café');",
+        )
+        .expect("FTS5 should be available in the bundled SQLite");
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM docs WHERE docs MATCH 'cafe'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("FTS5 MATCH should work");
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn captures_fts_stays_in_sync_with_captures() {
+        let conn = open_db(":memory:");
+        conn.execute(
+            "INSERT INTO captures (kind, text, amount, created_at) \
+             VALUES ('Idea', 'Turno con el médico', NULL, 1)",
+            [],
+        )
+        .unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM captures_fts WHERE captures_fts MATCH 'medico'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+
+        conn.execute("DELETE FROM captures", []).unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM captures_fts WHERE captures_fts MATCH 'medico'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 0);
+    }
+
+    #[test]
+    fn search_finds_captures_notes_and_goals_accent_insensitively() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO captures (kind, text, amount, created_at) \
+                 VALUES ('Recordatorio', 'Turno con el médico', NULL, 10)",
+                [],
+            )
+            .unwrap();
+            let day = DayEntry {
+                date: "2026-01-05".into(),
+                items: vec![],
+                mood: None,
+                note: Some("Tomar café después".into()),
+            };
+            let json = serde_json::to_string(&day).unwrap();
+            conn.execute(
+                "INSERT INTO days (date, json) VALUES (?1, ?2)",
+                rusqlite::params![day.date, json],
+            )
+            .unwrap();
+        }
+        let mut iv = Interview::new();
+        iv.answer(Answer::Score(7)).unwrap();
+        iv.answer(Answer::Areas(vec![Area::Salud])).unwrap();
+        iv.answer(Answer::Text("Turno con el médico".into()))
+            .unwrap();
+        iv.answer(Answer::Minutes(20)).unwrap();
+        iv.answer(Answer::Text("Día normal".into())).unwrap();
+        iv.answer(Answer::Area(Area::Salud)).unwrap();
+        save(&db, &iv).unwrap();
+
+        let hits = search_all(&db, "MEDICO").unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits
+            .iter()
+            .any(|h| h.kind == "captura" && h.source == "Recordatorio"));
+        assert!(hits
+            .iter()
+            .any(|h| h.kind == "meta" && h.source == "Salud"));
+
+        let cafe = search_all(&db, "\"CafÉ\"").unwrap();
+        assert_eq!(cafe.len(), 1);
+        assert_eq!(cafe[0].kind, "nota");
+        assert_eq!(cafe[0].source, "2026-01-05");
+
+        assert!(search_all(&db, "***()--").unwrap().is_empty());
+        assert!(search_all(&db, "AND OR NOT").unwrap().is_empty());
+    }
 }

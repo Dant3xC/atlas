@@ -14,6 +14,8 @@ mod day;
 pub use day::{streak, DayEntry, DayError, DayItem};
 
 pub mod markdown;
+pub mod search;
+pub use search::{sanitize_query, text_matches};
 /// The areas of life ATLAS can work on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Area {

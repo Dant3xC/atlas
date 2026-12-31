@@ -163,3 +163,15 @@ export interface ExportDto {
 
 export const exportVault = () =>
   request<ExportDto>("/api/export", { method: "POST" });
+
+export type SearchKind = "captura" | "nota" | "meta";
+
+export interface SearchHitDto {
+  kind: SearchKind;
+  text: string;
+  source: string;
+  created_at: number | null;
+}
+
+export const searchAtlas = (q: string) =>
+  request<SearchHitDto[]>(`/api/search?q=${encodeURIComponent(q)}`);

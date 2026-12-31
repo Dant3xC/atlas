@@ -12,6 +12,7 @@ import {
   getToday,
   removeCapture,
   resetInterview,
+  searchAtlas,
   setTodayMood,
   setTodayNote,
   toggleTodayItem,
@@ -20,6 +21,7 @@ import {
   type CaptureDto,
   type DayDto,
   type ExportDto,
+  type SearchHitDto,
   type StateDto,
 } from "./api";
 
@@ -482,6 +484,8 @@ function PlanView({
 
   return (
     <div className="plan fade-in">
+      <SearchPanel />
+
       <section className="section">
         <div className="section-label">Tu día de hoy</div>
         {today ? (
@@ -681,6 +685,84 @@ function PlanView({
         )}
       </section>
     </div>
+  );
+}
+
+/* ---------- search ---------- */
+
+const SEARCH_KIND_LABEL: Record<SearchHitDto["kind"], string> = {
+  captura: "Captura",
+  nota: "Nota",
+  meta: "Meta",
+};
+
+function SearchPanel() {
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<SearchHitDto[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) {
+      setHits([]);
+      setError(null);
+      setSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setSearching(true);
+    const id = window.setTimeout(() => {
+      searchAtlas(q)
+        .then((results) => {
+          if (!cancelled) {
+            setHits(results);
+            setError(null);
+          }
+        })
+        .catch((e) => {
+          if (!cancelled) {
+            setHits([]);
+            setError(e instanceof Error ? e.message : "Error inesperado");
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(id);
+    };
+  }, [query]);
+
+  return (
+    <section className="section">
+      <div className="section-label">Buscar</div>
+      <input
+        type="text"
+        value={query}
+        aria-label="Buscar en ATLAS"
+        placeholder="Capturas, notas y metas…"
+        onChange={(e) => setQuery(e.target.value)}
+      />
+      {query.trim() && (
+        <div className="search-results">
+          {searching && <p className="empty-note">Buscando…</p>}
+          {!searching && error && <p className="error">{error}</p>}
+          {!searching && !error && hits.length === 0 && (
+            <p className="empty-note">Sin resultados.</p>
+          )}
+          {hits.map((hit, i) => (
+            <div className="search-hit" key={`${hit.kind}-${hit.source}-${i}`}>
+              <span className="search-kind">{SEARCH_KIND_LABEL[hit.kind]}</span>
+              <span className="search-text">{hit.text}</span>
+              <span className="search-source">{hit.source}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 
