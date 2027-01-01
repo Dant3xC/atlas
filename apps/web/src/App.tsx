@@ -10,9 +10,10 @@ import {
   getCaptures,
   getInterview,
   getToday,
+  rebuildSearchIndex,
   removeCapture,
   resetInterview,
-  searchAtlas,
+  searchAtlasSemantic,
   setTodayMood,
   setTodayNote,
   toggleTodayItem,
@@ -701,28 +702,34 @@ function SearchPanel() {
   const [hits, setHits] = useState<SearchHitDto[]>([]);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [semanticNotice, setSemanticNotice] = useState<string | null>(null);
+  const [rebuilding, setRebuilding] = useState(false);
+  const [revision, setRevision] = useState(0);
 
   useEffect(() => {
     const q = query.trim();
     if (!q) {
       setHits([]);
       setError(null);
+      setSemanticNotice(null);
       setSearching(false);
       return;
     }
     let cancelled = false;
     setSearching(true);
     const id = window.setTimeout(() => {
-      searchAtlas(q)
+      searchAtlasSemantic(q)
         .then((results) => {
           if (!cancelled) {
-            setHits(results);
+            setHits(results.hits);
+            setSemanticNotice(results.semantic_ok ? null : results.semantic_message);
             setError(null);
           }
         })
         .catch((e) => {
           if (!cancelled) {
             setHits([]);
+            setSemanticNotice(null);
             setError(e instanceof Error ? e.message : "Error inesperado");
           }
         })
@@ -734,7 +741,20 @@ function SearchPanel() {
       cancelled = true;
       window.clearTimeout(id);
     };
-  }, [query]);
+  }, [query, revision]);
+
+  const rebuild = async () => {
+    setRebuilding(true);
+    setError(null);
+    try {
+      await rebuildSearchIndex();
+      setRevision((n) => n + 1);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Error inesperado");
+    } finally {
+      setRebuilding(false);
+    }
+  };
 
   return (
     <section className="section">
@@ -750,6 +770,17 @@ function SearchPanel() {
         <div className="search-results">
           {searching && <p className="empty-note">Buscando…</p>}
           {!searching && error && <p className="error">{error}</p>}
+          {!searching && semanticNotice && (
+            <div className="search-hit">
+              <span className="search-kind">Aviso</span>
+              <span className="search-text">{semanticNotice}</span>
+              <span className="search-source">
+                <button className="link-btn" disabled={rebuilding} onClick={rebuild}>
+                  {rebuilding ? "Reconstruyendo índice…" : "Reconstruir índice semántico"}
+                </button>
+              </span>
+            </div>
+          )}
           {!searching && !error && hits.length === 0 && (
             <p className="empty-note">Sin resultados.</p>
           )}
@@ -757,7 +788,9 @@ function SearchPanel() {
             <div className="search-hit" key={`${hit.kind}-${hit.source}-${i}`}>
               <span className="search-kind">{SEARCH_KIND_LABEL[hit.kind]}</span>
               <span className="search-text">{hit.text}</span>
-              <span className="search-source">{hit.source}</span>
+              <span className="search-source">
+                {hit.source} · {hit.mode === "semantic" ? "semántico" : "palabras clave"}
+              </span>
             </div>
           ))}
         </div>

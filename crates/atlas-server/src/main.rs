@@ -4,8 +4,8 @@
 
 use atlas_core::{
     classify, markdown::{render_area, render_captures, render_day},
-    sanitize_query, streak, text_matches, Area, Answer, Capture, CaptureKind, DayEntry, DayError,
-    DayItem, Interview, Plan, Profile, PromptKind,
+    sanitize_query, streak, text_matches, top_k, Area, Answer, Capture, CaptureKind, DayEntry,
+    DayError, DayItem, Doc, Interview, Plan, Profile, PromptKind,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -15,6 +15,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,9 +23,70 @@ use tower_http::services::{ServeDir, ServeFile};
 
 type Db = Arc<Mutex<rusqlite::Connection>>;
 
+/// Local embedding backend. The server uses fastembed on CPU; tests inject a
+/// deterministic fake so ranking and degradation stay testable without a model.
+trait Embedder: Send + Sync {
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, String>;
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String>;
+}
+
+struct LocalEmbedder {
+    model: Mutex<Option<fastembed::TextEmbedding>>,
+}
+
+impl LocalEmbedder {
+    fn new() -> Self {
+        Self {
+            model: Mutex::new(None),
+        }
+    }
+
+    fn ensure_loaded(&self) -> Result<std::sync::MutexGuard<'_, Option<fastembed::TextEmbedding>>, String> {
+        let mut guard = self
+            .model
+            .lock()
+            .map_err(|_| "el modelo local de embeddings quedó bloqueado".to_string())?;
+        if guard.is_none() {
+            let options = fastembed::TextInitOptions::new(
+                fastembed::EmbeddingModel::ParaphraseMLMiniLML12V2,
+            );
+            let model = fastembed::TextEmbedding::try_new(options)
+                .map_err(|e| format!("no se pudo cargar el modelo local de embeddings: {e}"))?;
+            *guard = Some(model);
+        }
+        Ok(guard)
+    }
+}
+
+impl Embedder for LocalEmbedder {
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+        let guard = self.ensure_loaded()?;
+        let model = guard.as_ref().expect("model is loaded");
+        let vectors = model
+            .query_embed([text], None)
+            .map_err(|e| format!("no se pudo calcular el embedding: {e}"))?;
+        vectors
+            .into_iter()
+            .next()
+            .ok_or_else(|| "el modelo no devolvió ningún vector".to_string())
+    }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.ensure_loaded()?;
+        let model = guard.as_ref().expect("model is loaded");
+        model
+            .passage_embed(texts, None)
+            .map_err(|e| format!("no se pudieron calcular los embeddings: {e}"))
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     db: Db,
+    embedder: Arc<dyn Embedder>,
 }
 
 /// What the client needs to render the conversation.
@@ -177,6 +239,8 @@ struct NoteInput {
 struct SearchParams {
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -185,6 +249,23 @@ struct SearchHitDto {
     text: String,
     source: String,
     created_at: Option<i64>,
+    mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct SearchResponseDto {
+    hits: Vec<SearchHitDto>,
+    semantic_ok: bool,
+    semantic_message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SearchPayload {
+    Keyword(Vec<SearchHitDto>),
+    Semantic(SearchResponseDto),
 }
 
 #[derive(Debug)]
@@ -376,6 +457,13 @@ fn open_db(path: &str) -> rusqlite::Connection {
              content_rowid='id',
              tokenize='unicode61 remove_diacritics 2'
          );
+         CREATE TABLE IF NOT EXISTS embeddings (
+             kind TEXT NOT NULL,
+             source TEXT NOT NULL,
+             text TEXT NOT NULL,
+             vector BLOB NOT NULL,
+             PRIMARY KEY (kind, source, text)
+         );
          CREATE TRIGGER IF NOT EXISTS captures_ai AFTER INSERT ON captures BEGIN
              INSERT INTO captures_fts(rowid, text) VALUES (new.id, new.text);
          END;
@@ -528,6 +616,8 @@ fn search_all(db: &Db, raw_query: &str) -> Result<Vec<SearchHitDto>, ApiError> {
                     text: row.get(1)?,
                     source: row.get(0)?,
                     created_at: Some(row.get(2)?),
+                    mode: "keyword",
+                score: None,
                 })
             })
             .map_err(|e| ApiError(e.to_string()))?;
@@ -556,6 +646,8 @@ fn search_all(db: &Db, raw_query: &str) -> Result<Vec<SearchHitDto>, ApiError> {
                 text: note,
                 source: day.date,
                 created_at: None,
+                mode: "keyword",
+                score: None,
             });
         }
     }
@@ -569,6 +661,8 @@ fn search_all(db: &Db, raw_query: &str) -> Result<Vec<SearchHitDto>, ApiError> {
                     text: goal.text,
                     source: goal.area.label().to_string(),
                     created_at: None,
+                    mode: "keyword",
+                score: None,
                 });
             }
         }
@@ -577,11 +671,230 @@ fn search_all(db: &Db, raw_query: &str) -> Result<Vec<SearchHitDto>, ApiError> {
     Ok(hits)
 }
 
+struct IndexDoc {
+    kind: &'static str,
+    source: String,
+    text: String,
+}
+
+fn indexable_docs(db: &Db) -> Result<Vec<IndexDoc>, ApiError> {
+    let mut docs = Vec::new();
+    for capture in list_captures(db)? {
+        docs.push(IndexDoc {
+            kind: "captura",
+            source: capture.kind.label().to_string(),
+            text: capture.text,
+        });
+    }
+    let days = {
+        let conn = db.lock().unwrap();
+        list_days(&conn)?
+    };
+    for day in days {
+        if let Some(note) = day.note {
+            let note = note.trim();
+            if !note.is_empty() {
+                docs.push(IndexDoc {
+                    kind: "nota",
+                    source: day.date,
+                    text: note.to_string(),
+                });
+            }
+        }
+    }
+    let iv = load(db);
+    if let Some(plan) = iv.plan() {
+        for goal in plan.goals {
+            docs.push(IndexDoc {
+                kind: "meta",
+                source: goal.area.label().to_string(),
+                text: goal.text,
+            });
+        }
+    }
+    Ok(docs)
+}
+
+fn vector_to_blob(vector: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vector.len() * 4);
+    for value in vector {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn blob_to_vector(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+fn rebuild_embeddings(db: &Db, embedder: &dyn Embedder) -> Result<usize, ApiError> {
+    let docs = indexable_docs(db)?;
+    if docs.is_empty() {
+        let conn = db.lock().unwrap();
+        conn.execute("DELETE FROM embeddings", [])
+            .map_err(|e| ApiError(e.to_string()))?;
+        return Ok(0);
+    }
+    let texts: Vec<String> = docs.iter().map(|doc| doc.text.clone()).collect();
+    let vectors = embedder
+        .embed_documents(&texts)
+        .map_err(ApiError)?;
+    if vectors.len() != docs.len() {
+        return Err(ApiError(
+            "el modelo devolvió una cantidad de vectores inesperada".into(),
+        ));
+    }
+    let mut conn = db.lock().unwrap();
+    let tx = conn
+        .transaction()
+        .map_err(|e| ApiError(e.to_string()))?;
+    tx.execute("DELETE FROM embeddings", [])
+        .map_err(|e| ApiError(e.to_string()))?;
+    for (doc, vector) in docs.iter().zip(vectors.iter()) {
+        tx.execute(
+            "INSERT INTO embeddings (kind, source, text, vector) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![doc.kind, doc.source, doc.text, vector_to_blob(vector)],
+        )
+        .map_err(|e| ApiError(e.to_string()))?;
+    }
+    tx.commit().map_err(|e| ApiError(e.to_string()))?;
+    Ok(docs.len())
+}
+
+fn kind_from_str(kind: &str) -> &'static str {
+    match kind {
+        "nota" => "nota",
+        "meta" => "meta",
+        _ => "captura",
+    }
+}
+
+fn search_semantic(
+    db: &Db,
+    embedder: &dyn Embedder,
+    raw_query: &str,
+) -> Result<SearchResponseDto, ApiError> {
+    let keyword_hits = search_all(db, raw_query)?;
+    if raw_query.trim().is_empty() {
+        return Ok(SearchResponseDto {
+            hits: Vec::new(),
+            semantic_ok: true,
+            semantic_message: None,
+        });
+    }
+
+    let stored = {
+        let conn = db.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT kind, source, text, vector FROM embeddings")
+            .map_err(|e| ApiError(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .map_err(|e| ApiError(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| ApiError(e.to_string()))?);
+        }
+        out
+    };
+
+    if stored.is_empty() {
+        return Ok(SearchResponseDto {
+            hits: keyword_hits,
+            semantic_ok: false,
+            semantic_message: Some(
+                "El índice semántico está vacío. Reconstruilo para buscar por significado."
+                    .into(),
+            ),
+        });
+    }
+
+    let query_vector = match embedder.embed_query(raw_query.trim()) {
+        Ok(vector) => vector,
+        Err(error) => {
+            return Ok(SearchResponseDto {
+                hits: keyword_hits,
+                semantic_ok: false,
+                semantic_message: Some(format!(
+                    "Búsqueda semántica no disponible: {error}. Mostrando solo resultados por palabras clave."
+                )),
+            });
+        }
+    };
+
+    let docs: Vec<Doc> = stored
+        .iter()
+        .map(|(_, _, text, blob)| Doc {
+            text: text.clone(),
+            vector: blob_to_vector(blob),
+        })
+        .collect();
+    let ranked = top_k(&query_vector, &docs, 5);
+
+    let mut hits = keyword_hits;
+    let mut seen: HashSet<(String, String, String)> = hits
+        .iter()
+        .map(|hit| (hit.kind.to_string(), hit.source.clone(), hit.text.clone()))
+        .collect();
+    for (index, score) in ranked {
+        if score <= 0.0 {
+            continue;
+        }
+        let (kind, source, text, _) = &stored[index];
+        let key = (kind.clone(), source.clone(), text.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        hits.push(SearchHitDto {
+            kind: kind_from_str(kind),
+            text: text.clone(),
+            source: source.clone(),
+            created_at: None,
+            mode: "semantic",
+            score: Some(score),
+        });
+    }
+
+    Ok(SearchResponseDto {
+        hits,
+        semantic_ok: true,
+        semantic_message: None,
+    })
+}
+
 async fn get_search(
     State(state): State<AppState>,
     Query(params): Query<SearchParams>,
-) -> Result<Json<Vec<SearchHitDto>>, ApiError> {
-    Ok(Json(search_all(&state.db, &params.q)?))
+) -> Result<Json<SearchPayload>, ApiError> {
+    if params.mode.as_deref() == Some("semantic") {
+        Ok(Json(SearchPayload::Semantic(search_semantic(
+            &state.db,
+            state.embedder.as_ref(),
+            &params.q,
+        )?)))
+    } else {
+        Ok(Json(SearchPayload::Keyword(search_all(
+            &state.db,
+            &params.q,
+        )?)))
+    }
+}
+
+async fn post_rebuild_embeddings(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let indexed = rebuild_embeddings(&state.db, state.embedder.as_ref())?;
+    Ok(Json(serde_json::json!({ "indexed": indexed })))
 }
 
 fn write_vault_file(vault: &FsPath, relative: &str, content: &str) -> Result<String, ApiError> {
@@ -673,6 +986,7 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/today/mood", post(post_mood))
         .route("/today/note", post(post_note))
         .route("/search", get(get_search))
+        .route("/search/rebuild", post(post_rebuild_embeddings))
         .route("/export", post(post_export));
 
     let index = ServeFile::new(format!("{web_dir}/index.html"));
@@ -696,9 +1010,13 @@ async fn main() {
     if let Some(parent) = std::path::Path::new(&db_path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    if std::env::var_os("FASTEMBED_CACHE_DIR").is_none() {
+        std::env::set_var("FASTEMBED_CACHE_DIR", "data/fastembed_cache");
+    }
 
     let state = AppState {
         db: Arc::new(Mutex::new(open_db(&db_path))),
+        embedder: Arc::new(LocalEmbedder::new()),
     };
     let app = router(state, &web_dir);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
@@ -716,6 +1034,172 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FakeEmbedder {
+        fail: bool,
+    }
+
+    impl Embedder for FakeEmbedder {
+        fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+            if self.fail {
+                return Err("modelo no disponible".into());
+            }
+            Ok(match text {
+                "cansado" | "sin energia" => vec![1.0, 0.0],
+                _ => vec![0.0, 1.0],
+            })
+        }
+
+        fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            if self.fail {
+                return Err("modelo no disponible".into());
+            }
+            Ok(texts
+                .iter()
+                .map(|text| match text.as_str() {
+                    "sin energía" => vec![1.0, 0.0],
+                    "comprar pan" => vec![0.1, 1.0],
+                    _ => vec![0.5, 0.5],
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn semantic_search_ranks_by_meaning_and_labels_results() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO captures (kind, text, amount, created_at) \
+                 VALUES ('Idea', 'sin energía', NULL, 10), \
+                        ('Tarea', 'comprar pan', NULL, 20)",
+                [],
+            )
+            .unwrap();
+        }
+        let embedder = FakeEmbedder { fail: false };
+        assert_eq!(rebuild_embeddings(&db, &embedder).unwrap(), 2);
+
+        let out = search_semantic(&db, &embedder, "cansado").unwrap();
+        assert!(out.semantic_ok);
+        assert!(out.semantic_message.is_none());
+        assert_eq!(out.hits.len(), 2);
+        assert_eq!(out.hits[0].text, "sin energía");
+        assert_eq!(out.hits[0].mode, "semantic");
+        assert_eq!(out.hits[1].text, "comprar pan");
+
+        let combined = search_semantic(&db, &embedder, "sin energia").unwrap();
+        let matching: Vec<_> = combined
+            .hits
+            .iter()
+            .filter(|hit| hit.text == "sin energía")
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].mode, "keyword");
+    }
+
+    #[test]
+    fn rebuild_indexes_captures_notes_and_goals() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO captures (kind, text, amount, created_at) \
+                 VALUES ('Idea', 'sin energía', NULL, 10)",
+                [],
+            )
+            .unwrap();
+            let day = DayEntry {
+                date: "2026-01-05".into(),
+                items: vec![],
+                mood: None,
+                note: Some("dormir poco".into()),
+            };
+            let json = serde_json::to_string(&day).unwrap();
+            conn.execute(
+                "INSERT INTO days (date, json) VALUES (?1, ?2)",
+                rusqlite::params![day.date, json],
+            )
+            .unwrap();
+        }
+        let mut iv = Interview::new();
+        iv.answer(Answer::Score(6)).unwrap();
+        iv.answer(Answer::Areas(vec![Area::Mente])).unwrap();
+        iv.answer(Answer::Text("bajar el estrés".into()))
+            .unwrap();
+        iv.answer(Answer::Minutes(20)).unwrap();
+        iv.answer(Answer::Text("Día normal".into())).unwrap();
+        iv.answer(Answer::Area(Area::Mente)).unwrap();
+        save(&db, &iv).unwrap();
+
+        let embedder = FakeEmbedder { fail: false };
+        assert_eq!(rebuild_embeddings(&db, &embedder).unwrap(), 3);
+    }
+
+    #[test]
+    fn semantic_search_degrades_to_keyword_when_model_unavailable() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO captures (kind, text, amount, created_at) \
+                 VALUES ('Recordatorio', 'Turno con el médico', NULL, 10)",
+                [],
+            )
+            .unwrap();
+        }
+        rebuild_embeddings(&db, &FakeEmbedder { fail: false }).unwrap();
+        let embedder = FakeEmbedder { fail: true };
+        let out = search_semantic(&db, &embedder, "medico").unwrap();
+        assert!(!out.semantic_ok);
+        assert!(out
+            .semantic_message
+            .unwrap_or_default()
+            .contains("modelo no disponible"));
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].kind, "captura");
+        assert_eq!(out.hits[0].mode, "keyword");
+    }
+
+    #[test]
+    fn semantic_search_reports_empty_index_without_pretending() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO captures (kind, text, amount, created_at) \
+                 VALUES ('Recordatorio', 'Turno con el médico', NULL, 10)",
+                [],
+            )
+            .unwrap();
+        }
+        let embedder = FakeEmbedder { fail: false };
+        let out = search_semantic(&db, &embedder, "medico").unwrap();
+        assert!(!out.semantic_ok);
+        assert!(out
+            .semantic_message
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains("índice"));
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].mode, "keyword");
+    }
+
+    #[test]
+    #[ignore = "probe requires downloading the local embedding model"]
+    fn probe_local_embedding_runs_on_cpu() {
+        use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+
+        let model = TextEmbedding::try_new(TextInitOptions::new(EmbeddingModel::ParaphraseMLMiniLML12V2))
+            .expect("load local embedding model");
+        let vectors = model
+            .embed(["Hoy gasté mucha plata en el supermercado"], None)
+            .expect("embed Spanish text");
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].len(), 384);
+        assert!(vectors[0].iter().all(|v| v.is_finite()));
+    }
 
     #[test]
     fn bundled_sqlite_has_fts5() {

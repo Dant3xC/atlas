@@ -171,7 +171,22 @@ export interface SearchHitDto {
   text: string;
   source: string;
   created_at: number | null;
+  mode: "keyword" | "semantic";
+}
+
+export interface SemanticSearchDto {
+  hits: SearchHitDto[];
+  semantic_ok: boolean;
+  semantic_message: string | null;
 }
 
 export const searchAtlas = (q: string) =>
   request<SearchHitDto[]>(`/api/search?q=${encodeURIComponent(q)}`);
+
+export const searchAtlasSemantic = (q: string) =>
+  request<SemanticSearchDto>(
+    `/api/search?q=${encodeURIComponent(q)}&mode=semantic`,
+  );
+
+export const rebuildSearchIndex = () =>
+  request<{ indexed: number }>("/api/search/rebuild", { method: "POST" });

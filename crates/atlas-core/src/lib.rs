@@ -15,7 +15,9 @@ pub use day::{streak, DayEntry, DayError, DayItem};
 
 pub mod markdown;
 pub mod search;
+pub mod semantic;
 pub use search::{sanitize_query, text_matches};
+pub use semantic::{cosine, top_k, Doc};
 /// The areas of life ATLAS can work on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Area {
