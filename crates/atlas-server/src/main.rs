@@ -4,7 +4,7 @@
 
 use atlas_core::{
     assistant::{self, Context as AssistantContext, Intent, Source as AssistantSource},
-    classify, markdown::{render_area, render_captures, render_day},
+    classify, due, markdown::{render_area, render_captures, render_day},
     sanitize_query, streak, text_matches, top_k, when, Area, Answer, Capture, CaptureKind,
     DayEntry, DayError, DayItem, Doc, Interview, Plan, Profile, PromptKind,
 };
@@ -253,6 +253,12 @@ struct CalendarDto {
 #[derive(Deserialize)]
 struct CalendarParams {
     month: String,
+}
+
+#[derive(Deserialize)]
+struct DueParams {
+    #[serde(default)]
+    date: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -825,6 +831,37 @@ async fn get_calendar(
     Ok(Json(calendar_for(&state.db, &params.month)?))
 }
 
+/// Captures due on `date` or before it, oldest due date first (S1).
+fn due_captures(db: &Db, date: &str) -> Result<Vec<CaptureDto>, ApiError> {
+    if !due::is_valid_date(date) {
+        return Err(ApiError("La fecha debe tener formato YYYY-MM-DD.".into()));
+    }
+    let mut items: Vec<CaptureDto> = list_captures(db)?
+        .into_iter()
+        .filter(|capture| due::is_due_today(capture.due_date.as_deref(), date))
+        .collect();
+    items.sort_by(|a, b| {
+        a.due_date
+            .cmp(&b.due_date)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(items)
+}
+
+async fn get_due(
+    State(state): State<AppState>,
+    Query(params): Query<DueParams>,
+) -> Result<Json<Vec<CaptureDto>>, ApiError> {
+    let date = match params.date {
+        Some(date) => date,
+        None => {
+            let conn = state.db.lock().unwrap();
+            today_date(&conn)
+        }
+    };
+    Ok(Json(due_captures(&state.db, &date)?))
+}
+
 fn search_all(db: &Db, raw_query: &str) -> Result<Vec<SearchHitDto>, ApiError> {
     let query = sanitize_query(raw_query);
     if query.is_empty() {
@@ -1219,6 +1256,7 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/today/mood", post(post_mood))
         .route("/today/note", post(post_note))
         .route("/calendar", get(get_calendar))
+        .route("/due", get(get_due))
         .route("/search", get(get_search))
         .route("/search/rebuild", post(post_rebuild_embeddings))
         .route("/export", post(post_export));
@@ -1655,6 +1693,34 @@ mod tests {
             .find(|c| c.text == "tengo dentista")
             .unwrap();
         assert_eq!(unclear.due_date, None);
+    }
+
+    #[test]
+    fn due_returns_today_and_overdue_captures_and_rejects_bad_dates() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO captures (kind, text, amount, created_at, due_date) \
+                 VALUES ('Recordatorio', 'Ayer', NULL, 1, '2027-03-09'), \
+                        ('Recordatorio', 'Hoy', NULL, 2, '2027-03-10'), \
+                        ('Recordatorio', 'Manana', NULL, 3, '2027-03-11'), \
+                        ('Idea', 'Sin fecha', NULL, 4, NULL), \
+                        ('Recordatorio', 'Atrasado', NULL, 5, '2027-02-01')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let due = due_captures(&db, "2027-03-10").unwrap();
+        let texts: Vec<&str> = due.iter().map(|capture| capture.text.as_str()).collect();
+        assert_eq!(texts, vec!["Atrasado", "Ayer", "Hoy"]);
+
+        let none = due_captures(&db, "2027-01-01").unwrap();
+        assert!(none.is_empty());
+
+        assert!(due_captures(&db, "2027-03-32").is_err());
+        assert!(due_captures(&db, "no-es-fecha").is_err());
     }
 
     #[test]

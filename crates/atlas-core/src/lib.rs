@@ -14,12 +14,14 @@ mod day;
 pub use day::{streak, DayEntry, DayError, DayItem};
 
 pub mod assistant;
+pub mod due;
 pub mod markdown;
 pub mod search;
 pub mod semantic;
 pub mod when;
 pub use search::{sanitize_query, text_matches};
 pub use semantic::{cosine, top_k, Doc};
+pub use due::{due_between, is_due_today};
 /// The areas of life ATLAS can work on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Area {

@@ -110,6 +110,11 @@ export interface CaptureDto {
 
 export const getCaptures = () => request<CaptureDto[]>("/api/captures");
 
+export const getDue = (date?: string) =>
+  request<CaptureDto[]>(
+    date ? `/api/due?date=${encodeURIComponent(date)}` : "/api/due",
+  );
+
 export const addCapture = (text: string) =>
   request<CaptureDto[]>("/api/captures", {
     method: "POST",

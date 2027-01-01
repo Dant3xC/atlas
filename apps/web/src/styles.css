@@ -751,6 +751,82 @@ input::placeholder {
   white-space: nowrap;
 }
 
+/* ---------- due ---------- */
+
+.due-panel {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 0 18px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.due-banner {
+  border: 1px solid rgba(224, 163, 142, 0.45);
+  background: linear-gradient(180deg, rgba(34, 20, 18, 0.86), rgba(14, 10, 12, 0.86));
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.due-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.due-banner-title {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #e0a38e;
+}
+
+.due-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.due-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.due-item-text {
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.due-item-date {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #e0a38e;
+  white-space: nowrap;
+}
+
+.due-notify {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.due-notify-note {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+  line-height: 1.5;
+}
+
 /* ---------- calendar ---------- */
 
 .calendar-panel {

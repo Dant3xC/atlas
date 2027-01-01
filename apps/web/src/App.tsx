@@ -10,6 +10,7 @@ import {
   exportVault,
   getCalendar,
   getCaptures,
+  getDue,
   getInterview,
   getToday,
   rebuildSearchIndex,
@@ -31,6 +32,72 @@ import {
   type StateDto,
 } from "./api";
 
+type NotificationSupport = NotificationPermission | "unsupported";
+
+type PeriodicSyncRegistration = ServiceWorkerRegistration & {
+  periodicSync?: {
+    register: (
+      tag: string,
+      options?: { minInterval?: number },
+    ) => Promise<void>;
+  };
+};
+
+function notificationSupport(): NotificationSupport {
+  if (typeof window === "undefined" || !("Notification" in window)) {
+    return "unsupported";
+  }
+  return Notification.permission;
+}
+
+async function registerPeriodicSync() {
+  if (!("serviceWorker" in navigator)) return;
+  try {
+    const registration = (await navigator.serviceWorker
+      .ready) as PeriodicSyncRegistration;
+    if (!registration.periodicSync) return;
+    await registration.periodicSync.register("atlas-due", {
+      minInterval: 60 * 60 * 1000,
+    });
+  } catch {
+    /* browsers may throttle or reject background work; the banner stays reliable */
+  }
+}
+
+async function showDueNotification(items: CaptureDto[], date: string) {
+  if (typeof window === "undefined" || !("Notification" in window)) return;
+  if (Notification.permission !== "granted" || items.length === 0) return;
+  const title =
+    items.length === 1
+      ? "ATLAS: 1 vencimiento"
+      : `ATLAS: ${items.length} vencimientos`;
+  const body = items
+    .map((item) =>
+      item.due_date && item.due_date < date
+        ? `${item.text} (venció ${item.due_date})`
+        : item.text,
+    )
+    .join("\n");
+  const options: NotificationOptions = {
+    body,
+    tag: `atlas-due-${date}`,
+    icon: "/icon-192.svg",
+    badge: "/icon-192.svg",
+  };
+  try {
+    if ("serviceWorker" in navigator) {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (registration) {
+        await registration.showNotification(title, options);
+        return;
+      }
+    }
+    new Notification(title, options);
+  } catch {
+    /* the platform may skip or reject notifications: never claim delivery */
+  }
+}
+
 const AREA_INDEX: Record<Area, string> = {
   Salud: "01",
   Trabajo: "02",
@@ -49,6 +116,22 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => new Date());
+  const [due, setDue] = useState<CaptureDto[]>([]);
+  const [permission, setPermission] =
+    useState<NotificationSupport>(() => notificationSupport());
+
+  const refreshDue = useCallback(async (opts?: { notify?: boolean }) => {
+    try {
+      const date = localDateKey();
+      const items = await getDue(date);
+      setDue(items);
+      if (opts?.notify !== false) {
+        await showDueNotification(items, date);
+      }
+    } catch {
+      /* keep showing the last stored due items */
+    }
+  }, []);
 
   useEffect(() => {
     getInterview().then(setState).catch((e) => setError(e.message));
@@ -56,6 +139,44 @@ export default function App() {
     const id = setInterval(() => setNow(new Date()), 30_000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    void refreshDue({ notify: true });
+    if (notificationSupport() === "granted") void registerPeriodicSync();
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      setNow(new Date());
+      void refreshDue({ notify: true });
+    };
+    const onFocus = () => {
+      setNow(new Date());
+      void refreshDue({ notify: true });
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [refreshDue]);
+
+  useEffect(() => {
+    void refreshDue({ notify: false });
+  }, [captures, refreshDue]);
+
+  const enableNotifications = useCallback(async () => {
+    if (notificationSupport() !== "default") return;
+    try {
+      const result = await Notification.requestPermission();
+      setPermission(result);
+      if (result === "granted") {
+        await registerPeriodicSync();
+        await refreshDue({ notify: true });
+      }
+    } catch {
+      setPermission(notificationSupport());
+    }
+  }, [refreshDue]);
 
   const send = useCallback(async (answer: AnswerInput) => {
     setBusy(true);
@@ -110,6 +231,13 @@ export default function App() {
         busy={busy}
       />
 
+      <DuePanel
+        items={due}
+        today={localDateKey(now)}
+        permission={permission}
+        onEnable={enableNotifications}
+      />
+
       <div className="core-wrap">
         <Core mode={busy ? "thinking" : done ? "done" : "idle"} />
       </div>
@@ -147,6 +275,65 @@ export default function App() {
         />
       )}
     </div>
+  );
+}
+
+/* ---------- due ---------- */
+
+function DuePanel({
+  items,
+  today,
+  permission,
+  onEnable,
+}: {
+  items: CaptureDto[];
+  today: string;
+  permission: NotificationSupport;
+  onEnable: () => void;
+}) {
+  if (items.length === 0 && permission !== "default") return null;
+  return (
+    <section className={`due-panel ${items.length > 0 ? "has-due" : ""}`}>
+      {items.length > 0 && (
+        <div className="due-banner">
+          <div className="due-banner-head">
+            <span className="due-banner-title">Vencen hoy o antes</span>
+            <span className="badge">{items.length}</span>
+          </div>
+          <div className="due-list">
+            {items.map((item) => (
+              <div className="due-item" key={item.id}>
+                <span className="due-item-text">{item.text}</span>
+                {item.due_date && (
+                  <span className="due-item-date">
+                    {item.due_date < today ? "venció" : "vence"} {item.due_date}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="due-notify">
+        {permission === "granted" ? (
+          <span className="due-notify-note">
+            Notificaciones del sistema activas. El navegador puede postergarlas; este aviso siempre aparece.
+          </span>
+        ) : permission === "denied" ? (
+          <span className="due-notify-note">
+            Las notificaciones están bloqueadas en este navegador. El aviso de arriba sigue funcionando.
+          </span>
+        ) : permission === "unsupported" ? (
+          <span className="due-notify-note">
+            Este navegador no ofrece notificaciones del sistema. El aviso de arriba sigue funcionando.
+          </span>
+        ) : (
+          <button className="text-action due-enable" onClick={onEnable}>
+            Activar notificaciones
+          </button>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -721,6 +908,10 @@ const WEEKDAY_HEADERS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
 
 function pad2(n: number) {
   return String(n).padStart(2, "0");
+}
+
+function localDateKey(date = new Date()) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
 function localMonthKey() {
