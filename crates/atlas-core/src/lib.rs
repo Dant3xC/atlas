@@ -13,6 +13,7 @@ pub use capture::{classify, Capture, CaptureError, CaptureKind};
 mod day;
 pub use day::{streak, DayEntry, DayError, DayItem};
 
+pub mod assistant;
 pub mod markdown;
 pub mod search;
 pub mod semantic;

@@ -3,6 +3,7 @@
 //! Single user, single machine, no accounts and no paid services (S1).
 
 use atlas_core::{
+    assistant::{self, Context as AssistantContext, Intent, Source as AssistantSource},
     classify, markdown::{render_area, render_captures, render_day},
     sanitize_query, streak, text_matches, top_k, Area, Answer, Capture, CaptureKind, DayEntry,
     DayError, DayItem, Doc, Interview, Plan, Profile, PromptKind,
@@ -166,6 +167,25 @@ struct GoalEdit {
 #[derive(Deserialize)]
 struct NewCapture {
     text: String,
+}
+
+#[derive(Deserialize)]
+struct AssistantInput {
+    #[serde(
+        default,
+        alias = "text",
+        alias = "prompt",
+        alias = "input",
+        alias = "question",
+        alias = "q"
+    )]
+    message: String,
+}
+
+#[derive(Serialize)]
+struct AssistantReplyDto {
+    answer: String,
+    sources: Vec<AssistantSource>,
 }
 
 #[derive(Serialize)]
@@ -422,6 +442,69 @@ async fn post_capture(
         .map_err(|e| ApiError(e.to_string()))?;
     }
     Ok(Json(list_captures(&state.db)?))
+}
+
+fn assistant_context(db: &Db) -> Result<AssistantContext, ApiError> {
+    let iv = load(db);
+    let profile = iv.profile();
+    let today = get_or_create_today(db)?;
+    let days = {
+        let conn = db.lock().unwrap();
+        list_days(&conn)?
+    };
+    let streak_count = streak(&days);
+    let captures = list_captures(db)?
+        .into_iter()
+        .map(|capture| Capture {
+            kind: capture.kind,
+            text: capture.text,
+            amount: capture.amount,
+        })
+        .collect();
+    Ok(AssistantContext {
+        profile,
+        today: Some(today),
+        streak: streak_count,
+        captures,
+        days,
+        retrieval: Vec::new(),
+    })
+}
+
+fn assistant_reply(db: &Db, message: &str) -> Result<AssistantReplyDto, ApiError> {
+    let mut ctx = assistant_context(db)?;
+    if assistant::detect_intent(message) == Intent::Search {
+        let query = assistant::extract_search_query(message);
+        if !query.is_empty() {
+            let hits = search_all(db, &query)?;
+            ctx.retrieval = hits
+                .into_iter()
+                .map(|hit| AssistantSource {
+                    kind: hit.kind.to_string(),
+                    source: hit.source,
+                    text: hit.text,
+                })
+                .collect();
+        }
+    }
+    let reply = assistant::respond(message, &ctx);
+    Ok(AssistantReplyDto {
+        answer: reply.answer,
+        sources: reply.sources,
+    })
+}
+
+async fn post_assistant(
+    State(state): State<AppState>,
+    Json(body): Json<AssistantInput>,
+) -> Result<Json<AssistantReplyDto>, ApiError> {
+    let message = body.message.trim();
+    if message.is_empty() {
+        return Err(ApiError(
+            "Escribí algo para que ATLAS te responda.".into(),
+        ));
+    }
+    Ok(Json(assistant_reply(&state.db, message)?))
 }
 
 async fn delete_capture(
@@ -981,6 +1064,7 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/profile/minutes", post(post_minutes))
         .route("/captures", get(get_captures).post(post_capture))
         .route("/captures/{id}", delete(delete_capture))
+        .route("/assistant", post(post_assistant))
         .route("/today", get(get_today))
         .route("/today/toggle", post(post_toggle))
         .route("/today/mood", post(post_mood))
@@ -1300,5 +1384,105 @@ mod tests {
 
         assert!(search_all(&db, "***()--").unwrap().is_empty());
         assert!(search_all(&db, "AND OR NOT").unwrap().is_empty());
+    }
+
+    fn save_done_interview(db: &Db) {
+        let mut iv = Interview::new();
+        iv.answer(Answer::Score(7)).unwrap();
+        iv.answer(Answer::Areas(vec![Area::Salud, Area::Dinero]))
+            .unwrap();
+        iv.answer(Answer::Text("Correr tres veces por semana".into()))
+            .unwrap();
+        iv.answer(Answer::Text("Anotar cada gasto".into()))
+            .unwrap();
+        iv.answer(Answer::Minutes(30)).unwrap();
+        iv.answer(Answer::Text("Trabajo y un rato de lectura".into()))
+            .unwrap();
+        iv.answer(Answer::Area(Area::Salud)).unwrap();
+        save(db, &iv).unwrap();
+    }
+
+    #[test]
+    fn assistant_today_uses_stored_day_profile_and_streak() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        save_done_interview(&db);
+
+        let mut today = get_or_create_today(&db).unwrap();
+        today.toggle(0).unwrap();
+        today.set_mood(8).unwrap();
+        today.set_note("Me trabé con lo segundo");
+        save_day(&db, &today).unwrap();
+
+        let yesterday: String = {
+            let conn = db.lock().unwrap();
+            conn.query_row("SELECT date('now', 'localtime', '-1 day')", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        let mut prev = DayEntry::new(&yesterday, vec!["Algo".into()]);
+        prev.toggle(0).unwrap();
+        save_day(&db, &prev).unwrap();
+
+        let reply = assistant_reply(&db, "¿Qué tengo que hacer hoy?").unwrap();
+        assert!(reply.answer.contains("1/3"), "{}", reply.answer);
+        assert!(reply.answer.contains("8/10"), "{}", reply.answer);
+        assert!(reply.answer.contains("racha de 2"), "{}", reply.answer);
+        assert!(reply.answer.contains("30"), "{}", reply.answer);
+        assert!(reply.answer.contains("Salud"), "{}", reply.answer);
+    }
+
+    #[test]
+    fn assistant_money_and_past_text_are_grounded_with_sources() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        save_done_interview(&db);
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO captures (kind, text, amount, created_at) \
+                 VALUES ('Gasto', 'Gasté 1500 en comida', 1500, 10), \
+                        ('Recordatorio', 'Turno con el médico', NULL, 20)",
+                [],
+            )
+            .unwrap();
+        }
+        let mut cafe = DayEntry::new("2026-01-05", vec![]);
+        cafe.set_note("Tomar café después de almorzar");
+        save_day(&db, &cafe).unwrap();
+
+        let money = assistant_reply(&db, "¿Cuánto gasté?").unwrap();
+        assert!(money.answer.contains("1500"), "{}", money.answer);
+
+        let notes = assistant_reply(&db, "¿Qué anoté sobre el café?").unwrap();
+        assert!(
+            notes.answer.contains("Tomar café después de almorzar"),
+            "{}",
+            notes.answer
+        );
+        assert!(
+            notes
+                .sources
+                .iter()
+                .any(|s| s.kind == "nota" && s.source == "2026-01-05"),
+            "expected the note as a named source"
+        );
+
+        let capture = assistant_reply(&db, "¿Qué anoté sobre el médico?").unwrap();
+        assert!(
+            capture.answer.contains("Turno con el médico"),
+            "{}",
+            capture.answer
+        );
+        assert!(
+            capture
+                .sources
+                .iter()
+                .any(|s| s.kind == "captura" && s.source == "Recordatorio"),
+            "expected the capture as a named source"
+        );
+
+        let unknown = assistant_reply(&db, "Me gustaría pintar el techo de azul").unwrap();
+        assert!(unknown.answer.to_lowercase().contains("captura"));
+        assert!(unknown.sources.is_empty());
     }
 }

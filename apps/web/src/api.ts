@@ -190,3 +190,20 @@ export const searchAtlasSemantic = (q: string) =>
 
 export const rebuildSearchIndex = () =>
   request<{ indexed: number }>("/api/search/rebuild", { method: "POST" });
+
+export interface AssistantSource {
+  kind: string;
+  source: string;
+  text: string;
+}
+
+export interface AssistantReply {
+  answer: string;
+  sources: AssistantSource[];
+}
+
+export const askAssistant = (message: string) =>
+  request<AssistantReply>("/api/assistant", {
+    method: "POST",
+    body: JSON.stringify({ message }),
+  });

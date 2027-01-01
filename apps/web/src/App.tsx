@@ -4,6 +4,7 @@ import {
   AREA_LABEL,
   addCapture,
   answerInterview,
+  askAssistant,
   editGoal,
   editMinutes,
   exportVault,
@@ -19,6 +20,7 @@ import {
   toggleTodayItem,
   type Area,
   type AnswerInput,
+  type AssistantSource,
   type CaptureDto,
   type DayDto,
   type ExportDto,
@@ -485,6 +487,7 @@ function PlanView({
 
   return (
     <div className="plan fade-in">
+      <AssistantPanel />
       <SearchPanel />
 
       <section className="section">
@@ -689,6 +692,175 @@ function PlanView({
   );
 }
 
+/* ---------- assistant ---------- */
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  start: () => void;
+  stop: () => void;
+  onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+  onend: () => void;
+  onerror: () => void;
+}
+
+function useDictation(
+  onTranscript: (transcript: string) => void,
+  onError: (message: string) => void,
+) {
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef<{ stop?: () => void } | null>(null);
+  const dictate = () => {
+    const w = window as unknown as {
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const Engine = w.webkitSpeechRecognition;
+    if (!Engine) {
+      onError("Este navegador no permite dictar. Escribilo.");
+      return;
+    }
+    if (listening) {
+      recognitionRef.current?.stop?.();
+      setListening(false);
+      return;
+    }
+    const rec = new Engine();
+    rec.lang = "es-AR";
+    rec.continuous = false;
+    rec.interimResults = false;
+    rec.onresult = (e) => {
+      onTranscript(e.results[0][0].transcript);
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => {
+      setListening(false);
+      onError("No pude escucharte. Probá de nuevo.");
+    };
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
+  };
+  return { listening, dictate };
+}
+
+interface AssistantMessage {
+  id: number;
+  role: "user" | "assistant";
+  text: string;
+  sources?: AssistantSource[];
+}
+
+function AssistantPanel() {
+  const [messages, setMessages] = useState<AssistantMessage[]>([]);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const nextId = useRef(0);
+  const { listening, dictate } = useDictation(
+    (transcript) => setText((prev) => (prev ? `${prev} ${transcript}` : transcript)),
+    (message) => setError(message),
+  );
+
+  const send = async () => {
+    const message = text.trim();
+    if (!message || busy) return;
+    setBusy(true);
+    setError(null);
+    const userId = nextId.current++;
+    setMessages((prev) => [...prev, { id: userId, role: "user", text: message }]);
+    setText("");
+    try {
+      const reply = await askAssistant(message);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: nextId.current++,
+          role: "assistant",
+          text: reply.answer,
+          sources: reply.sources,
+        },
+      ]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Error inesperado");
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: nextId.current++,
+          role: "assistant",
+          text: "No pude responderte ahora. Probá de nuevo.",
+        },
+      ]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="section">
+      <div className="section-label">Hablá con ATLAS</div>
+      {messages.length > 0 && (
+        <div className="assistant-thread">
+          {messages.map((m) => (
+            <div key={m.id} className={`assistant-msg is-${m.role}`}>
+              <span className="assistant-role">
+                {m.role === "user" ? "Vos" : "ATLAS"}
+              </span>
+              <p className="assistant-text">{m.text}</p>
+              {m.sources && m.sources.length > 0 && (
+                <ul className="assistant-sources">
+                  {m.sources.map((s, i) => (
+                    <li key={`${s.kind}-${s.source}-${i}`}>
+                      <span className="assistant-source-kind">{s.kind}</span>{" "}
+                      {s.source}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="panel assistant-input">
+        <div className="edit-row">
+          <input
+            type="text"
+            value={text}
+            aria-label="Mensaje para ATLAS"
+            placeholder="Preguntale a ATLAS por tu día, tus gastos o lo que anotaste…"
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                send();
+              }
+            }}
+          />
+          <button
+            className="accept"
+            style={{ width: "auto", padding: "0 16px" }}
+            disabled={busy || !text.trim()}
+            onClick={send}
+          >
+            {busy ? "…" : "Enviar"}
+          </button>
+          <button
+            className={`mic-btn ${listening ? "is-live" : ""}`}
+            onClick={() => {
+              setError(null);
+              dictate();
+            }}
+            title="Dictar"
+          >
+            {listening ? "Escuchando" : "Dictar"}
+          </button>
+        </div>
+        {error && <p className="error">{error}</p>}
+      </div>
+    </section>
+  );
+}
+
 /* ---------- search ---------- */
 
 const SEARCH_KIND_LABEL: Record<SearchHitDto["kind"], string> = {
@@ -862,9 +1034,11 @@ function CaptureSheet({
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [listening, setListening] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const recognitionRef = useRef<unknown>(null);
+  const { listening, dictate } = useDictation(
+    (transcript) => setText((prev) => (prev ? `${prev} ${transcript}` : transcript)),
+    (message) => setError(message),
+  );
 
   const save = async () => {
     if (!text.trim()) return;
@@ -880,47 +1054,9 @@ function CaptureSheet({
     }
   };
 
-  const dictate = () => {
-    const w = window as unknown as {
-      speechSynthesis?: unknown;
-      webkitSpeechRecognition?: new () => {
-        lang: string;
-        continuous: boolean;
-        interimResults: boolean;
-        start: () => void;
-        stop: () => void;
-        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-        onend: () => void;
-        onerror: () => void;
-      };
-    };
-    const Engine = w.webkitSpeechRecognition;
-    if (!Engine) {
-      setError("Este navegador no permite dictar. Escribilo.");
-      return;
-    }
-    if (listening) {
-      (recognitionRef.current as { stop?: () => void } | null)?.stop?.();
-      setListening(false);
-      return;
-    }
-    const rec = new Engine();
-    rec.lang = "es-AR";
-    rec.continuous = false;
-    rec.interimResults = false;
-    rec.onresult = (e) => {
-      const transcript = e.results[0][0].transcript;
-      setText((prev) => (prev ? `${prev} ${transcript}` : transcript));
-    };
-    rec.onend = () => setListening(false);
-    rec.onerror = () => {
-      setListening(false);
-      setError("No pude escucharte. Probá de nuevo.");
-    };
-    recognitionRef.current = rec;
-    setListening(true);
+  const startDictation = () => {
     setError(null);
-    rec.start();
+    dictate();
   };
 
   return (
@@ -947,7 +1083,7 @@ function CaptureSheet({
           </button>
           <button
             className={`mic-btn ${listening ? "is-live" : ""}`}
-            onClick={dictate}
+            onClick={startDictation}
             title="Dictar"
           >
             {listening ? "Escuchando" : "Dictar"}

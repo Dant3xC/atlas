@@ -930,3 +930,44 @@ input::placeholder {
   from { opacity: 0; transform: translateY(5px); }
   to { opacity: 1; transform: none; }
 }
+
+/* ---------- assistant ---------- */
+
+.assistant-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.assistant-msg {
+  border-left: 1px solid var(--rule);
+  padding: 8px 12px;
+}
+
+.assistant-msg.is-user {
+  border-left-color: var(--gold);
+}
+
+.assistant-role,
+.assistant-source-kind {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.assistant-text {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
+.assistant-sources {
+  margin: 8px 0 0;
+  padding-left: 16px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--dim);
+}
