@@ -25,7 +25,7 @@ day they belong to.
 ## Tasks
 
 - T23 — `atlas-core`: `when` module — resolve Spanish relative and absolute
-  dates against a reference day, with tests. Specs: S3, S4, S5.
+  dates against a reference day, with tests. Specs: S3, S4, S5. Commit see below.
 - T24 — `atlas-server`: `due_date` on captures, resolve it on capture creation,
   `GET /api/calendar?month=YYYY-MM` returning the per-day rollup. Specs: S1, S3.
 - T25 — `apps/web`: month grid with day states, day detail, due items marked.
@@ -34,3 +34,15 @@ day they belong to.
 ## Log
 
 - L31: "debe haber calendario para apoyar todo".
+
+- L32 (evidence): worker RED observed on both crates; `cargo test -p atlas-core`
+  67/67 (9 when tests), `cargo test -p atlas-server` 11/11 (1 ignored probe),
+  `tsc --noEmit` and `vite build` ok.
+- L33 (evidence, live): "mañana tengo dentista a las 10" resolved to 2027-01-02,
+  "el 5 de enero empiezo el curso" to 2027-01-05, "el lunes tengo que ir al
+  banco" to 2027-01-04 as Tarea; `GET /api/calendar?month=2027-01` returned
+  per-day rollups with `due` items; the browser grid showed "Enero 2027" with
+  the due marker on day 2 and the day detail "2 de enero".
+- L34 (defect found live): a dated capture that was not money stayed classified
+  as `Idea` ("mañana tengo dentista" -> Idea). Fixed in `create_capture`: a
+  dated non-money capture is a `Recordatorio`; pinned by the server test.

@@ -8,6 +8,7 @@ import {
   editGoal,
   editMinutes,
   exportVault,
+  getCalendar,
   getCaptures,
   getInterview,
   getToday,
@@ -21,6 +22,8 @@ import {
   type Area,
   type AnswerInput,
   type AssistantSource,
+  type CalendarDayDto,
+  type CalendarDto,
   type CaptureDto,
   type DayDto,
   type ExportDto,
@@ -561,6 +564,11 @@ function PlanView({
       </section>
 
       <section className="section">
+        <div className="section-label">Calendario</div>
+        <CalendarPanel today={today} captures={captures} />
+      </section>
+
+      <section className="section">
         <div className="section-label">Tus metas del año</div>
         <div className="goals">
           {plan.goals.map((goal) => (
@@ -688,6 +696,263 @@ function PlanView({
           <CaptureList captures={captures} onDrop={onDrop} />
         )}
       </section>
+    </div>
+  );
+}
+
+/* ---------- calendar ---------- */
+
+const MONTH_NAMES = [
+  "enero",
+  "febrero",
+  "marzo",
+  "abril",
+  "mayo",
+  "junio",
+  "julio",
+  "agosto",
+  "septiembre",
+  "octubre",
+  "noviembre",
+  "diciembre",
+];
+
+const WEEKDAY_HEADERS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
+
+function pad2(n: number) {
+  return String(n).padStart(2, "0");
+}
+
+function localMonthKey() {
+  const now = new Date();
+  return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}`;
+}
+
+function shiftMonth(month: string, delta: number) {
+  const [yearStr, monthStr] = month.split("-");
+  const date = new Date(Date.UTC(Number(yearStr), Number(monthStr) - 1 + delta, 1));
+  return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}`;
+}
+
+function monthCells(month: string) {
+  const [yearStr, monthStr] = month.split("-");
+  const year = Number(yearStr);
+  const mon = Number(monthStr);
+  const first = new Date(Date.UTC(year, mon - 1, 1));
+  const blanks = (first.getUTCDay() + 6) % 7; // Monday first.
+  const total = new Date(Date.UTC(year, mon, 0)).getUTCDate();
+  const cells = Array.from({ length: total }, (_, i) => {
+    const day = i + 1;
+    return { date: `${month}-${pad2(day)}`, day };
+  });
+  return { blanks, cells };
+}
+
+function monthLabel(month: string) {
+  const [yearStr, monthStr] = month.split("-");
+  const name = MONTH_NAMES[Number(monthStr) - 1] ?? monthStr;
+  return `${name} ${yearStr}`;
+}
+
+function dayLabel(date: string) {
+  const [, monthStr, dayStr] = date.split("-");
+  const name = MONTH_NAMES[Number(monthStr) - 1] ?? monthStr;
+  return `${Number(dayStr)} de ${name}`;
+}
+
+function CalendarPanel({
+  today,
+  captures,
+}: {
+  today: DayDto | null;
+  captures: CaptureDto[];
+}) {
+  const [month, setMonth] = useState(
+    () => today?.date.slice(0, 7) ?? localMonthKey(),
+  );
+  const [calendar, setCalendar] = useState<CalendarDto | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    getCalendar(month)
+      .then((data) => {
+        if (!cancelled) {
+          setCalendar(data);
+          setError(null);
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setCalendar(null);
+          setError(e instanceof Error ? e.message : "Error inesperado");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [month, today, captures]);
+
+  const byDate = useMemo(() => {
+    const map = new Map<string, CalendarDayDto>();
+    calendar?.days.forEach((day) => map.set(day.date, day));
+    return map;
+  }, [calendar]);
+
+  const { blanks, cells } = useMemo(() => monthCells(month), [month]);
+  const selectedDay = selected ? byDate.get(selected) : undefined;
+
+  const goMonth = (delta: number) => {
+    setSelected(null);
+    setMonth((prev) => shiftMonth(prev, delta));
+  };
+
+  return (
+    <div className="calendar-panel">
+      <div className="calendar-head">
+        <button
+          className="calendar-nav"
+          onClick={() => goMonth(-1)}
+          aria-label="Mes anterior"
+        >
+          ‹
+        </button>
+        <div className="calendar-month">{monthLabel(month)}</div>
+        <button
+          className="calendar-nav"
+          onClick={() => goMonth(1)}
+          aria-label="Mes siguiente"
+        >
+          ›
+        </button>
+      </div>
+
+      <div className="calendar-grid">
+        {WEEKDAY_HEADERS.map((label) => (
+          <div className="calendar-weekday" key={label}>
+            {label}
+          </div>
+        ))}
+        {Array.from({ length: blanks }, (_, i) => (
+          <div className="calendar-cell is-blank" key={`blank-${i}`} />
+        ))}
+        {cells.map(({ date, day }) => {
+          const entry = byDate.get(date);
+          const hasProgress = (entry?.done_count ?? 0) > 0;
+          const closed = entry?.closed ?? false;
+          const dueCount = entry?.due.length ?? 0;
+          const active = Boolean(entry);
+          return (
+            <button
+              key={date}
+              className={[
+                "calendar-cell",
+                active ? "has-data" : "",
+                today?.date === date ? "is-today" : "",
+                selected === date ? "is-selected" : "",
+                hasProgress ? "has-progress" : "",
+                closed ? "is-closed" : "",
+                dueCount > 0 ? "has-due" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              onClick={() => setSelected(date)}
+              aria-label={`${day} de ${monthLabel(month)}`}
+            >
+              <span className="calendar-day">{day}</span>
+              <span className="calendar-marks">
+                {hasProgress && (
+                  <span className="calendar-mark mark-progress">
+                    {entry!.done_count}/{entry!.total}
+                  </span>
+                )}
+                {closed && (
+                  <span className="calendar-mark mark-closed">
+                    {entry?.mood != null ? `${entry.mood}/10` : "✓"}
+                  </span>
+                )}
+                {dueCount > 0 && (
+                  <span className="calendar-mark mark-due">• {dueCount}</span>
+                )}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {loading && <p className="empty-note">Cargando calendario…</p>}
+      {error && <p className="error">{error}</p>}
+
+      <div className="calendar-legend">
+        <span>1/3 prioridades</span>
+        <span>8/10 cerrado</span>
+        <span>• vencimientos</span>
+      </div>
+
+      {selected && (
+        <div className="calendar-detail panel">
+          <div className="calendar-detail-head">
+            <span className="today-progress">{dayLabel(selected)}</span>
+            {selectedDay?.closed && <span className="badge">Día cerrado</span>}
+          </div>
+          {selectedDay ? (
+            <>
+              {selectedDay.items.length > 0 ? (
+                <div className="today-items">
+                  {selectedDay.items.map((item, i) => (
+                    <div
+                      key={i}
+                      className={`today-item calendar-detail-item ${item.done ? "is-done" : ""}`}
+                    >
+                      <span className="today-check" aria-hidden="true">
+                        {item.done ? "✓" : String(i + 1).padStart(2, "0")}
+                      </span>
+                      <span className="today-text">{item.text}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="empty-note">Sin prioridades.</p>
+              )}
+
+              <p className="calendar-detail-reading">
+                {selectedDay.mood != null
+                  ? `Lectura: ${selectedDay.mood}/10`
+                  : "Sin lectura."}
+              </p>
+
+              {selectedDay.note && (
+                <p className="calendar-detail-note">{selectedDay.note}</p>
+              )}
+
+              {selectedDay.due.length > 0 && (
+                <div className="calendar-due">
+                  <div className="today-reading-label">Vence este día</div>
+                  <div className="capture-list">
+                    {selectedDay.due.map((capture) => (
+                      <div className="capture-item" key={capture.id}>
+                        <span className={kindClass(capture.kind)}>
+                          {capture.kind}
+                        </span>
+                        <span className="capture-text">{capture.text}</span>
+                        <span className="capture-amount">vence</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="empty-note">Sin datos este día.</p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -989,7 +1254,12 @@ function CaptureList({
       {captures.map((c) => (
         <div className="capture-item" key={c.id}>
           <span className={kindClass(c.kind)}>{c.kind}</span>
-          <span className="capture-text">{c.text}</span>
+          <span className="capture-text">
+            {c.text}
+            {c.due_date && (
+              <span className="capture-due"> · vence {c.due_date}</span>
+            )}
+          </span>
           <span style={{ display: "flex", gap: 10, alignItems: "baseline" }}>
             {c.amount != null && (
               <span className="capture-amount">

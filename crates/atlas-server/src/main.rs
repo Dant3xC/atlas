@@ -5,8 +5,8 @@
 use atlas_core::{
     assistant::{self, Context as AssistantContext, Intent, Source as AssistantSource},
     classify, markdown::{render_area, render_captures, render_day},
-    sanitize_query, streak, text_matches, top_k, Area, Answer, Capture, CaptureKind, DayEntry,
-    DayError, DayItem, Doc, Interview, Plan, Profile, PromptKind,
+    sanitize_query, streak, text_matches, top_k, when, Area, Answer, Capture, CaptureKind,
+    DayEntry, DayError, DayItem, Doc, Interview, Plan, Profile, PromptKind,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -195,6 +195,7 @@ struct CaptureDto {
     text: String,
     amount: Option<f64>,
     created_at: i64,
+    due_date: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -229,6 +230,29 @@ impl DayDto {
             streak,
         }
     }
+}
+
+#[derive(Serialize)]
+struct CalendarDayDto {
+    date: String,
+    items: Vec<DayItem>,
+    mood: Option<u8>,
+    note: Option<String>,
+    done_count: usize,
+    total: usize,
+    closed: bool,
+    due: Vec<CaptureDto>,
+}
+
+#[derive(Serialize)]
+struct CalendarDto {
+    month: String,
+    days: Vec<CalendarDayDto>,
+}
+
+#[derive(Deserialize)]
+struct CalendarParams {
+    month: String,
 }
 
 #[derive(Serialize)]
@@ -386,37 +410,67 @@ async fn post_minutes(
     Ok(state_response(&iv))
 }
 
+fn capture_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CaptureDto> {
+    let kind: String = row.get(1)?;
+    let kind = match kind.as_str() {
+        "Tarea" => CaptureKind::Tarea,
+        "Recordatorio" => CaptureKind::Recordatorio,
+        "Gasto" => CaptureKind::Gasto,
+        _ => CaptureKind::Idea,
+    };
+    Ok(CaptureDto {
+        id: row.get(0)?,
+        kind,
+        text: row.get(2)?,
+        amount: row.get(3)?,
+        created_at: row.get(4)?,
+        due_date: row.get(5)?,
+    })
+}
+
 fn list_captures(db: &Db) -> Result<Vec<CaptureDto>, ApiError> {
     let conn = db.lock().unwrap();
     let mut stmt = conn
         .prepare(
-            "SELECT id, kind, text, amount, created_at FROM captures \
+            "SELECT id, kind, text, amount, created_at, due_date FROM captures \
              ORDER BY id DESC LIMIT 200",
         )
         .map_err(|e| ApiError(e.to_string()))?;
     let rows = stmt
-        .query_map([], |row| {
-            let kind: String = row.get(1)?;
-            let kind = match kind.as_str() {
-                "Tarea" => CaptureKind::Tarea,
-                "Recordatorio" => CaptureKind::Recordatorio,
-                "Gasto" => CaptureKind::Gasto,
-                _ => CaptureKind::Idea,
-            };
-            Ok(CaptureDto {
-                id: row.get(0)?,
-                kind,
-                text: row.get(2)?,
-                amount: row.get(3)?,
-                created_at: row.get(4)?,
-            })
-        })
+        .query_map([], |row| capture_from_row(row))
         .map_err(|e| ApiError(e.to_string()))?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(|e| ApiError(e.to_string()))?);
     }
     Ok(out)
+}
+
+fn create_capture(db: &Db, text: &str) -> Result<Vec<CaptureDto>, ApiError> {
+    let capture = classify(text)?;
+    {
+        let conn = db.lock().unwrap();
+        let reference = today_date(&conn);
+        let due_date = when::resolve(&capture.text, &reference);
+        // Something dated that is not money is a reminder, not an idea (S3).
+        let kind_label = if capture.kind == CaptureKind::Idea && due_date.is_some() {
+            CaptureKind::Recordatorio.label()
+        } else {
+            capture.kind.label()
+        };
+        conn.execute(
+            "INSERT INTO captures (kind, text, amount, created_at, due_date) \
+             VALUES (?1, ?2, ?3, unixepoch(), ?4)",
+            rusqlite::params![
+                kind_label,
+                capture.text,
+                capture.amount,
+                due_date
+            ],
+        )
+        .map_err(|e| ApiError(e.to_string()))?;
+    }
+    list_captures(db)
 }
 
 async fn get_captures(State(state): State<AppState>) -> Result<Json<Vec<CaptureDto>>, ApiError> {
@@ -427,21 +481,7 @@ async fn post_capture(
     State(state): State<AppState>,
     Json(body): Json<NewCapture>,
 ) -> Result<Json<Vec<CaptureDto>>, ApiError> {
-    let capture = classify(&body.text)?;
-    {
-        let conn = state.db.lock().unwrap();
-        conn.execute(
-            "INSERT INTO captures (kind, text, amount, created_at) \
-             VALUES (?1, ?2, ?3, unixepoch())",
-            rusqlite::params![
-                capture.kind.label(),
-                capture.text,
-                capture.amount
-            ],
-        )
-        .map_err(|e| ApiError(e.to_string()))?;
-    }
-    Ok(Json(list_captures(&state.db)?))
+    Ok(Json(create_capture(&state.db, &body.text)?))
 }
 
 fn assistant_context(db: &Db) -> Result<AssistantContext, ApiError> {
@@ -528,7 +568,8 @@ fn open_db(path: &str) -> rusqlite::Connection {
              kind TEXT NOT NULL,
              text TEXT NOT NULL,
              amount REAL,
-             created_at INTEGER NOT NULL
+             created_at INTEGER NOT NULL,
+             due_date TEXT
          );
          CREATE TABLE IF NOT EXISTS days (
              date TEXT PRIMARY KEY,
@@ -562,6 +603,21 @@ fn open_db(path: &str) -> rusqlite::Connection {
          INSERT INTO captures_fts(captures_fts) VALUES ('rebuild');",
     )
     .expect("cannot create the ATLAS tables");
+    let has_due_date = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(captures)")
+            .expect("cannot inspect the captures table");
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("cannot read the captures columns")
+            .filter_map(|column| column.ok())
+            .collect();
+        columns.iter().any(|name| name == "due_date")
+    };
+    if !has_due_date {
+        conn.execute("ALTER TABLE captures ADD COLUMN due_date TEXT", [])
+            .expect("cannot add the due_date column");
+    }
     conn
 }
 
@@ -674,6 +730,99 @@ async fn post_note(
     day.set_note(input.note.as_deref().unwrap_or(""));
     save_day(&state.db, &day)?;
     day_response(&state.db, day)
+}
+
+fn valid_month(month: &str) -> bool {
+    let bytes = month.as_bytes();
+    if bytes.len() != 7 || bytes[4] != b'-' {
+        return false;
+    }
+    let year = &month[0..4];
+    let month_num = &month[5..7];
+    if !year.bytes().all(|b| b.is_ascii_digit())
+        || !month_num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    match year.parse::<u32>() {
+        Ok(y) if y >= 1 => {}
+        _ => return false,
+    }
+    matches!(month_num.parse::<u32>(), Ok(1..=12))
+}
+
+fn calendar_for(db: &Db, month: &str) -> Result<CalendarDto, ApiError> {
+    if !valid_month(month) {
+        return Err(ApiError("El mes debe tener formato YYYY-MM.".into()));
+    }
+    let prefix = format!("{month}-");
+    let (days, due_captures) = {
+        let conn = db.lock().unwrap();
+        let days = list_days(&conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, text, amount, created_at, due_date FROM captures \
+                 WHERE due_date LIKE ?1 ORDER BY id ASC",
+            )
+            .map_err(|e| ApiError(e.to_string()))?;
+        let rows = stmt
+            .query_map([format!("{prefix}%")], |row| capture_from_row(row))
+            .map_err(|e| ApiError(e.to_string()))?;
+        let mut due = Vec::new();
+        for row in rows {
+            due.push(row.map_err(|e| ApiError(e.to_string()))?);
+        }
+        (days, due)
+    };
+
+    let mut by_date: BTreeMap<String, CalendarDayDto> = BTreeMap::new();
+    for day in days.into_iter().filter(|day| day.date.starts_with(&prefix)) {
+        let done_count = day.done_count();
+        let closed = day.is_closed();
+        let total = day.items.len();
+        by_date.insert(
+            day.date.clone(),
+            CalendarDayDto {
+                date: day.date,
+                items: day.items,
+                mood: day.mood,
+                note: day.note,
+                done_count,
+                total,
+                closed,
+                due: Vec::new(),
+            },
+        );
+    }
+
+    for capture in due_captures {
+        let Some(date) = capture.due_date.clone() else {
+            continue;
+        };
+        let entry = by_date.entry(date.clone()).or_insert_with(|| CalendarDayDto {
+            date,
+            items: Vec::new(),
+            mood: None,
+            note: None,
+            done_count: 0,
+            total: 0,
+            closed: false,
+            due: Vec::new(),
+        });
+        entry.due.push(capture);
+    }
+
+    Ok(CalendarDto {
+        month: month.to_string(),
+        days: by_date.into_values().collect(),
+    })
+}
+
+async fn get_calendar(
+    State(state): State<AppState>,
+    Query(params): Query<CalendarParams>,
+) -> Result<Json<CalendarDto>, ApiError> {
+    Ok(Json(calendar_for(&state.db, &params.month)?))
 }
 
 fn search_all(db: &Db, raw_query: &str) -> Result<Vec<SearchHitDto>, ApiError> {
@@ -1069,6 +1218,7 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/today/toggle", post(post_toggle))
         .route("/today/mood", post(post_mood))
         .route("/today/note", post(post_note))
+        .route("/calendar", get(get_calendar))
         .route("/search", get(get_search))
         .route("/search/rebuild", post(post_rebuild_embeddings))
         .route("/export", post(post_export));
@@ -1484,5 +1634,78 @@ mod tests {
         let unknown = assistant_reply(&db, "Me gustaría pintar el techo de azul").unwrap();
         assert!(unknown.answer.to_lowercase().contains("captura"));
         assert!(unknown.sources.is_empty());
+    }
+
+    #[test]
+    fn capture_resolves_due_date_from_text_or_keeps_none_when_unclear() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        create_capture(&db, "viaje el 15/3/2027").unwrap();
+        create_capture(&db, "tengo dentista").unwrap();
+
+        let captures = list_captures(&db).unwrap();
+        assert_eq!(captures.len(), 2);
+        let trip = captures
+            .iter()
+            .find(|c| c.text == "viaje el 15/3/2027")
+            .unwrap();
+        assert_eq!(trip.due_date.as_deref(), Some("2027-03-15"));
+        assert_eq!(trip.kind, CaptureKind::Recordatorio, "a dated thing is a reminder");
+        let unclear = captures
+            .iter()
+            .find(|c| c.text == "tengo dentista")
+            .unwrap();
+        assert_eq!(unclear.due_date, None);
+    }
+
+    #[test]
+    fn calendar_rollup_merges_days_and_due_captures_per_month() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        let mut day = DayEntry::new("2027-03-10", vec!["Uno".into(), "Dos".into()]);
+        day.toggle(0).unwrap();
+        day.set_mood(8).unwrap();
+        day.set_note("Bien");
+        save_day(&db, &day).unwrap();
+
+        let other = DayEntry::new("2027-04-10", vec!["Fuera".into()]);
+        save_day(&db, &other).unwrap();
+
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO captures (kind, text, amount, created_at, due_date) \
+                 VALUES ('Recordatorio', 'Dentista', NULL, 1, '2027-03-10'), \
+                        ('Tarea', 'Pagar', NULL, 2, '2027-03-20'), \
+                        ('Idea', 'Sin fecha', NULL, 3, NULL), \
+                        ('Tarea', 'Otro mes', NULL, 4, '2027-04-01')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let calendar = calendar_for(&db, "2027-03").unwrap();
+        assert_eq!(calendar.month, "2027-03");
+        let dates: Vec<&str> = calendar.days.iter().map(|d| d.date.as_str()).collect();
+        assert_eq!(dates, vec!["2027-03-10", "2027-03-20"]);
+
+        let tenth = &calendar.days[0];
+        assert_eq!(tenth.done_count, 1);
+        assert_eq!(tenth.total, 2);
+        assert!(tenth.closed);
+        assert_eq!(tenth.mood, Some(8));
+        assert_eq!(tenth.note.as_deref(), Some("Bien"));
+        assert_eq!(tenth.due.len(), 1);
+        assert_eq!(tenth.due[0].text, "Dentista");
+
+        let twentieth = &calendar.days[1];
+        assert_eq!(twentieth.done_count, 0);
+        assert_eq!(twentieth.total, 0);
+        assert!(!twentieth.closed);
+        assert_eq!(twentieth.due.len(), 1);
+        assert_eq!(twentieth.due[0].text, "Pagar");
+
+        let empty = calendar_for(&db, "2020-01").unwrap();
+        assert!(empty.days.is_empty());
+        assert!(calendar_for(&db, "2027-13").is_err());
+        assert!(calendar_for(&db, "2027-3").is_err());
     }
 }

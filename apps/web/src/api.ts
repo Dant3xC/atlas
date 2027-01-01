@@ -105,6 +105,7 @@ export interface CaptureDto {
   text: string;
   amount: number | null;
   created_at: number;
+  due_date: string | null;
 }
 
 export const getCaptures = () => request<CaptureDto[]>("/api/captures");
@@ -153,6 +154,25 @@ export const setTodayNote = (note: string) =>
     method: "POST",
     body: JSON.stringify({ note }),
   });
+
+export interface CalendarDayDto {
+  date: string;
+  items: DayItem[];
+  mood: number | null;
+  note: string | null;
+  done_count: number;
+  total: number;
+  closed: boolean;
+  due: CaptureDto[];
+}
+
+export interface CalendarDto {
+  month: string;
+  days: CalendarDayDto[];
+}
+
+export const getCalendar = (month: string) =>
+  request<CalendarDto>(`/api/calendar?month=${encodeURIComponent(month)}`);
 
 export interface ExportDto {
   paths: string[];
