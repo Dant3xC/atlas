@@ -41,3 +41,12 @@ its arguments — never calculate, never recall, never search the internet.
 
 - L36 (chosen): "Registro de herramientas primero" — cheap, no installs, and it
   makes the local model a drop-in later.
+
+- L38 (evidence): worker 10 tools tests + full suites; parent rebuilt and verified
+  live on :8787: `GET /api/tools` lists 8 tools with schemas; `POST
+  /api/tools/call` (body `{name, args}`) answered `estado_del_dia`, `gastos`
+  ($15000, 1 gasto), `buscar` (heladera, with source), `nutricion` (200 g arroz ->
+  260 kcal, and states the packaged dataset is not installed), `ejercicio` (30
+  min correr 75 kg -> ~321 kcal, same disclosure); unknown tool -> 400
+  `unknown_tool`, unknown arg -> 400 `invalid_argument`, mood 99 -> 400
+  `out_of_range`, nothing changed.

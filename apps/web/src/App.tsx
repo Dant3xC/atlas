@@ -13,6 +13,7 @@ import {
   getDue,
   getInterview,
   getToday,
+  getTools,
   rebuildSearchIndex,
   removeCapture,
   resetInterview,
@@ -30,6 +31,7 @@ import {
   type ExportDto,
   type SearchHitDto,
   type StateDto,
+  type ToolSpec,
 } from "./api";
 
 type NotificationSupport = NotificationPermission | "unsupported";
@@ -1212,11 +1214,21 @@ function AssistantPanel() {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [tools, setTools] = useState<ToolSpec[]>([]);
+  const [toolsError, setToolsError] = useState<string | null>(null);
   const nextId = useRef(0);
   const { listening, dictate } = useDictation(
     (transcript) => setText((prev) => (prev ? `${prev} ${transcript}` : transcript)),
     (message) => setError(message),
   );
+
+  useEffect(() => {
+    getTools()
+      .then(setTools)
+      .catch((e) =>
+        setToolsError(e instanceof Error ? e.message : "Error inesperado"),
+      );
+  }, []);
 
   const send = async () => {
     const message = text.trim();
@@ -1255,6 +1267,38 @@ function AssistantPanel() {
   return (
     <section className="section">
       <div className="section-label">Hablá con ATLAS</div>
+      <div className="tool-menu">
+        <div className="tool-menu-head">
+          <span>Herramientas de ATLAS</span>
+          {tools.length > 0 && <span className="badge">{tools.length}</span>}
+        </div>
+        {toolsError && <p className="error">{toolsError}</p>}
+        {tools.length > 0 && (
+          <ul className="tool-list">
+            {tools.map((tool) => {
+              const required = tool.args.required ?? [];
+              const args = Object.keys(tool.args.properties ?? {});
+              return (
+                <li className="tool-item" key={tool.name}>
+                  <div className="tool-head">
+                    <code className="tool-name">{tool.name}</code>
+                    <span className="tool-args">
+                      {args.length === 0
+                        ? "sin argumentos"
+                        : args
+                            .map((arg) =>
+                              required.includes(arg) ? `${arg}*` : arg,
+                            )
+                            .join(", ")}
+                    </span>
+                  </div>
+                  <p className="tool-description">{tool.description}</p>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
       {messages.length > 0 && (
         <div className="assistant-thread">
           {messages.map((m) => (

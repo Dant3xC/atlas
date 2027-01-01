@@ -232,3 +232,23 @@ export const askAssistant = (message: string) =>
     method: "POST",
     body: JSON.stringify({ message }),
   });
+
+export interface ToolArgSpec {
+  type: string;
+  description: string;
+  minimum?: number;
+  maximum?: number;
+  enum?: string[];
+}
+
+export interface ToolSpec {
+  name: string;
+  description: string;
+  args: {
+    type: string;
+    properties: Record<string, ToolArgSpec>;
+    required: string[];
+  };
+}
+
+export const getTools = () => request<ToolSpec[]>("/api/tools");

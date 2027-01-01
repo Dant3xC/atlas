@@ -4,9 +4,10 @@
 
 use atlas_core::{
     assistant::{self, Context as AssistantContext, Intent, Source as AssistantSource},
-    classify, due, markdown::{render_area, render_captures, render_day},
-    sanitize_query, streak, text_matches, top_k, when, Area, Answer, Capture, CaptureKind,
-    DayEntry, DayError, DayItem, Doc, Interview, Plan, Profile, PromptKind,
+    call_tool, classify, due, markdown::{render_area, render_captures, render_day},
+    sanitize_query, streak, text_matches, tool_specs, top_k, when, Area, Answer, Capture,
+    CaptureKind, DayEntry, DayError, DayItem, Doc, Interview, Plan, Profile, PromptKind,
+    ToolCapture, ToolContext, ToolError, ToolResult, ToolSpec,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -551,6 +552,103 @@ async fn post_assistant(
         ));
     }
     Ok(Json(assistant_reply(&state.db, message)?))
+}
+
+/// Read-only view for tools: `today` is built in memory when it was not saved
+/// yet, so a rejected tool call never creates or changes stored state (S4).
+fn tool_context(db: &Db) -> Result<ToolContext, ToolError> {
+    let iv = load(db);
+    let profile = iv.profile();
+    let (date, days, existing_today) = {
+        let conn = db.lock().unwrap();
+        let date = today_date(&conn);
+        let days = list_days(&conn).map_err(|e| ToolError::Unavailable(e.0))?;
+        let existing = load_day(&conn, &date).map_err(|e| ToolError::Unavailable(e.0))?;
+        (date, days, existing)
+    };
+    let today = match existing_today {
+        Some(day) => day,
+        None => {
+            let items = iv.plan().map(|plan| plan.today).unwrap_or_default();
+            DayEntry::new(&date, items)
+        }
+    };
+    let streak_count = streak(&days);
+    let captures = list_captures(db)
+        .map_err(|e| ToolError::Unavailable(e.0))?
+        .into_iter()
+        .map(|capture| ToolCapture {
+            kind: capture.kind,
+            text: capture.text,
+            amount: capture.amount,
+            due_date: capture.due_date,
+        })
+        .collect();
+    Ok(ToolContext {
+        profile,
+        today: Some(today),
+        streak: streak_count,
+        captures,
+        days,
+        retrieval: Vec::new(),
+    })
+}
+
+fn execute_tool(db: &Db, name: &str, args_json: &str) -> Result<ToolResult, ToolError> {
+    let mut ctx = tool_context(db)?;
+    let result = call_tool(name, args_json, &mut ctx)?;
+    if name == "registrar_dia" {
+        if let Some(day) = ctx.today.as_ref() {
+            save_day(db, day).map_err(|e| ToolError::Unavailable(e.0))?;
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+struct ToolCallInput {
+    name: String,
+    #[serde(default)]
+    args: Option<serde_json::Value>,
+    #[serde(default)]
+    args_json: Option<String>,
+}
+
+struct ToolCallError(ToolError);
+
+impl IntoResponse for ToolCallError {
+    fn into_response(self) -> axum::response::Response {
+        let code = self.0.code();
+        let message = self.0.to_string();
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message, "code": code })),
+        )
+            .into_response()
+    }
+}
+
+async fn get_tools() -> Json<Vec<ToolSpec>> {
+    Json(tool_specs())
+}
+
+async fn post_tool_call(
+    State(state): State<AppState>,
+    Json(body): Json<ToolCallInput>,
+) -> Result<Json<ToolResult>, ToolCallError> {
+    let args_json = match body.args_json {
+        Some(raw) => raw,
+        None => match body.args {
+            Some(value) if !value.is_null() => serde_json::to_string(&value).map_err(|e| {
+                ToolCallError(ToolError::InvalidArgument(format!(
+                    "Argumentos JSON inválidos: {e}"
+                )))
+            })?,
+            _ => "{}".to_string(),
+        },
+    };
+    let result = execute_tool(&state.db, body.name.trim(), &args_json).map_err(ToolCallError)?;
+    Ok(Json(result))
 }
 
 async fn delete_capture(
@@ -1251,6 +1349,8 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/captures", get(get_captures).post(post_capture))
         .route("/captures/{id}", delete(delete_capture))
         .route("/assistant", post(post_assistant))
+        .route("/tools", get(get_tools))
+        .route("/tools/call", post(post_tool_call))
         .route("/today", get(get_today))
         .route("/today/toggle", post(post_toggle))
         .route("/today/mood", post(post_mood))
@@ -1773,5 +1873,71 @@ mod tests {
         assert!(empty.days.is_empty());
         assert!(calendar_for(&db, "2027-13").is_err());
         assert!(calendar_for(&db, "2027-3").is_err());
+    }
+
+    #[test]
+    fn tools_menu_serializes_with_json_schema_like_args() {
+        let menu = serde_json::to_value(tool_specs()).unwrap();
+        let items = menu.as_array().unwrap();
+        assert_eq!(items.len(), 8);
+        assert_eq!(items[0]["name"], "estado_del_dia");
+        assert_eq!(items[0]["args"]["type"], "object");
+        let buscar = items
+            .iter()
+            .find(|item| item["name"] == "buscar")
+            .unwrap();
+        assert_eq!(buscar["args"]["required"][0], "consulta");
+        assert_eq!(buscar["args"]["properties"]["consulta"]["type"], "string");
+        let nutricion = items
+            .iter()
+            .find(|item| item["name"] == "nutricion")
+            .unwrap();
+        assert!(nutricion["description"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("dataset"));
+    }
+
+    #[test]
+    fn tool_call_reads_stored_data_and_rejects_bad_input_without_changes() {
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        save_done_interview(&db);
+        create_capture(&db, "Gasté 1500 en comida").unwrap();
+
+        let day = execute_tool(&db, "estado_del_dia", "{}").unwrap();
+        assert!(day.answer.contains("0/3"), "{}", day.answer);
+        assert!(day.answer.contains("30"), "{}", day.answer);
+        assert!(day.answer.contains("Salud"), "{}", day.answer);
+
+        let money = execute_tool(&db, "gastos", "{}").unwrap();
+        assert!(money.answer.contains("1500"), "{}", money.answer);
+
+        let food = execute_tool(&db, "nutricion", r#"{"alimento":"manzana"}"#).unwrap();
+        assert!(food.answer.to_lowercase().contains("todavía no está instalado"));
+
+        let before = list_captures(&db).unwrap().len();
+        let bad = execute_tool(&db, "capturas", r#"{"limite":0}"#).unwrap_err();
+        assert_eq!(bad.code(), "out_of_range");
+        assert_eq!(list_captures(&db).unwrap().len(), before);
+
+        let bad_reg = execute_tool(&db, "registrar_dia", r#"{"animo":11}"#).unwrap_err();
+        assert_eq!(bad_reg.code(), "out_of_range");
+        {
+            let conn = db.lock().unwrap();
+            let date = today_date(&conn);
+            assert!(load_day(&conn, &date).unwrap().is_none());
+        }
+
+        let saved = execute_tool(&db, "registrar_dia", r#"{"animo":8,"nota":"Bien"}"#).unwrap();
+        assert!(saved.answer.contains("8/10"), "{}", saved.answer);
+        assert!(saved.answer.contains("Bien"), "{}", saved.answer);
+        {
+            let conn = db.lock().unwrap();
+            let date = today_date(&conn);
+            let day = load_day(&conn, &date).unwrap().unwrap();
+            assert_eq!(day.mood, Some(8));
+            assert_eq!(day.note.as_deref(), Some("Bien"));
+        }
     }
 }

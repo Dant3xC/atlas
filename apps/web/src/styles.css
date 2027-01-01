@@ -1228,3 +1228,66 @@ input::placeholder {
   font-size: 11px;
   color: var(--dim);
 }
+
+.tool-menu {
+  margin-bottom: 14px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: rgba(10, 17, 32, 0.55);
+}
+
+.tool-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.tool-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tool-item {
+  border-top: 1px solid var(--rule);
+  padding-top: 8px;
+}
+
+.tool-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tool-name {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--gold-lit);
+}
+
+.tool-args {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+}
+
+.tool-description {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink);
+  opacity: 0.82;
+}
