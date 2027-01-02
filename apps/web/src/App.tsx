@@ -10,6 +10,7 @@ import {
   exportVault,
   getCalendar,
   getCaptures,
+  getDatasets,
   getDue,
   getInterview,
   getToday,
@@ -27,6 +28,7 @@ import {
   type CalendarDayDto,
   type CalendarDto,
   type CaptureDto,
+  type DatasetStatus,
   type DayDto,
   type ExportDto,
   type SearchHitDto,
@@ -1216,6 +1218,7 @@ function AssistantPanel() {
   const [error, setError] = useState<string | null>(null);
   const [tools, setTools] = useState<ToolSpec[]>([]);
   const [toolsError, setToolsError] = useState<string | null>(null);
+  const [datasets, setDatasets] = useState<DatasetStatus[]>([]);
   const nextId = useRef(0);
   const { listening, dictate } = useDictation(
     (transcript) => setText((prev) => (prev ? `${prev} ${transcript}` : transcript)),
@@ -1228,6 +1231,9 @@ function AssistantPanel() {
       .catch((e) =>
         setToolsError(e instanceof Error ? e.message : "Error inesperado"),
       );
+    getDatasets()
+      .then(setDatasets)
+      .catch(() => setDatasets([]));
   }, []);
 
   const send = async () => {
@@ -1273,6 +1279,29 @@ function AssistantPanel() {
           {tools.length > 0 && <span className="badge">{tools.length}</span>}
         </div>
         {toolsError && <p className="error">{toolsError}</p>}
+        {datasets.length > 0 && (
+          <ul className="dataset-status" aria-label="Estado de los datasets">
+            {datasets.map((dataset) => (
+              <li
+                className={`dataset-status-item ${dataset.installed ? "is-installed" : "is-missing"}`}
+                key={dataset.id}
+              >
+                <span className="dataset-status-label">{dataset.label}</span>
+                {dataset.installed ? (
+                  <span className="dataset-status-detail">
+                    instalado ({dataset.entries} entradas) · fuente:{" "}
+                    {dataset.source ?? "sin fuente"}
+                    {dataset.license ? ` · ${dataset.license}` : ""}
+                  </span>
+                ) : (
+                  <span className="dataset-status-detail">
+                    no instalado · se usa la tabla mínima
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
         {tools.length > 0 && (
           <ul className="tool-list">
             {tools.map((tool) => {

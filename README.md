@@ -61,10 +61,20 @@ odd/tasks/            documento de trabajo y specs
 cargo test -p atlas-core
 ```
 
+## Datos locales de nutrición y ejercicio
+
+Los datasets no se versionan (son artefactos generados). Se regeneran con:
+
+```bash
+cargo run -p atlas-datasets
+```
+
+Eso descarga y normaliza **USDA FoodData Central Foundation Foods** (dominio
+público) y **free-exercise-db** (Unlicense) en `data/datasets/nutrition.sqlite`
+y `exercises.sqlite`, con su fuente, licencia y sinónimos en español. Después de
+eso, las respuestas de nutrición y ejercicio son offline.
+
 ## Próximos pasos
 
-- Captura instantánea (dictar o escribir ideas, tareas y gastos).
-- "Tu día de hoy" como pantalla viva con registro diario.
-- Segundo cerebro con búsqueda.
-- IA local (modelo chico) como complemento opcional de la conversación.
-- APK con Tauri 2 cuando instalemos el SDK de Android.
+- Despachante local (llama.cpp + GBNF) que elige entre las herramientas de ATLAS.
+- APK con Tauri 2 para que no dependa de la computadora encendida.

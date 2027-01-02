@@ -1,4 +1,7 @@
-use atlas_core::tools::{call_tool, tool_specs, ToolCapture, ToolContext, ToolError};
+use atlas_core::tools::{
+    call_tool, tool_specs, ExerciseDataset, ExerciseEntry, FoodDataset, FoodEntry, Synonym,
+    ToolCapture, ToolContext, ToolError,
+};
 use atlas_core::{Area, CaptureKind, DayEntry, GoalEntry, Profile};
 
 fn profile() -> Profile {
@@ -78,6 +81,8 @@ fn context() -> ToolContext {
         ],
         days: vec![today(), cafe_day],
         retrieval: Vec::new(),
+        food_dataset: None,
+        exercise_dataset: None,
     }
 }
 
@@ -341,6 +346,149 @@ fn ejercicio_answers_from_local_table_and_discloses_missing_dataset() {
     .unwrap_err();
     assert!(matches!(light, ToolError::OutOfRange(_)), "{light:?}");
     assert_eq!(ctx, before);
+}
+
+#[test]
+fn nutricion_uses_packaged_dataset_with_spanish_synonyms_and_cites_source() {
+    let mut ctx = context();
+    ctx.food_dataset = Some(FoodDataset {
+        source: "USDA FoodData Central Foundation Foods".into(),
+        license: "Public domain (CC0 1.0)".into(),
+        entries: vec![
+            FoodEntry {
+                name: "Apples, red delicious, with skin, raw".into(),
+                kcal: 59.0,
+                protein: 0.3,
+                carbs: 14.4,
+                fat: 0.2,
+            },
+            FoodEntry {
+                name: "Rice, white, long grain, unenriched, raw".into(),
+                kcal: 365.0,
+                protein: 7.1,
+                carbs: 80.0,
+                fat: 0.66,
+            },
+        ],
+        synonyms: vec![
+            Synonym {
+                term: "arroz".into(),
+                target: "rice white long grain".into(),
+            },
+            Synonym {
+                term: "manzana".into(),
+                target: "apple red delicious".into(),
+            },
+        ],
+    });
+
+    let rice = call_tool("nutricion", r#"{"alimento":"arroz","gramos":200}"#, &mut ctx).unwrap();
+    assert!(rice.answer.contains("Rice, white, long grain"), "{}", rice.answer);
+    assert!(rice.answer.contains("730"), "{}", rice.answer);
+    assert!(rice.answer.contains("USDA FoodData Central Foundation Foods"), "{}", rice.answer);
+    assert!(
+        !rice.answer.to_lowercase().contains("todavía no está instalado")
+            && !rice.answer.to_lowercase().contains("todavia no esta instalado"),
+        "{}",
+        rice.answer
+    );
+    assert!(
+        rice.sources
+            .iter()
+            .any(|s| s.kind == "dataset" && s.source.contains("USDA FoodData Central")),
+        "{:?}",
+        rice.sources
+    );
+
+    let apple = call_tool("nutricion", r#"{"alimento":"manzana"}"#, &mut ctx).unwrap();
+    assert!(apple.answer.contains("Apples, red delicious"), "{}", apple.answer);
+    assert!(apple.answer.contains("59"), "{}", apple.answer);
+
+    let unknown = call_tool("nutricion", r#"{"alimento":"quinoa"}"#, &mut ctx).unwrap();
+    let unknown_lower = unknown.answer.to_lowercase();
+    assert!(unknown_lower.contains("quinoa"), "{}", unknown.answer);
+    assert!(!unknown_lower.contains("kcal"), "no inventa macros: {}", unknown.answer);
+    assert!(unknown.answer.contains("USDA FoodData Central Foundation Foods"), "{}", unknown.answer);
+}
+
+#[test]
+fn ejercicio_uses_packaged_dataset_with_spanish_synonyms_and_cites_source() {
+    let mut ctx = context();
+    ctx.exercise_dataset = Some(ExerciseDataset {
+        source: "free-exercise-db".into(),
+        license: "Public domain (Unlicense)".into(),
+        entries: vec![
+            ExerciseEntry {
+                name: "Running, Outdoor".into(),
+                category: "cardio".into(),
+                level: "beginner".into(),
+                equipment: "body only".into(),
+                primary_muscles: "quadriceps".into(),
+                met: 9.8,
+            },
+            ExerciseEntry {
+                name: "Bodyweight Squat".into(),
+                category: "strength".into(),
+                level: "beginner".into(),
+                equipment: "body only".into(),
+                primary_muscles: "quadriceps".into(),
+                met: 5.0,
+            },
+        ],
+        synonyms: vec![
+            Synonym {
+                term: "correr".into(),
+                target: "running outdoor".into(),
+            },
+            Synonym {
+                term: "sentadillas".into(),
+                target: "bodyweight squat".into(),
+            },
+        ],
+    });
+
+    let run = call_tool(
+        "ejercicio",
+        r#"{"actividad":"correr","minutos":30,"peso_kg":70}"#,
+        &mut ctx,
+    )
+    .unwrap();
+    assert!(run.answer.contains("Running, Outdoor"), "{}", run.answer);
+    assert!(run.answer.contains("360.15"), "{}", run.answer);
+    assert!(run.answer.contains("free-exercise-db"), "{}", run.answer);
+    assert!(
+        !run.answer.to_lowercase().contains("todavía no está instalado")
+            && !run.answer.to_lowercase().contains("todavia no esta instalado"),
+        "{}",
+        run.answer
+    );
+    assert!(
+        run.sources
+            .iter()
+            .any(|s| s.kind == "dataset" && s.source.contains("free-exercise-db")),
+        "{:?}",
+        run.sources
+    );
+
+    let squat = call_tool(
+        "ejercicio",
+        r#"{"actividad":"sentadillas","minutos":20}"#,
+        &mut ctx,
+    )
+    .unwrap();
+    assert!(squat.answer.contains("Bodyweight Squat"), "{}", squat.answer);
+    assert!(squat.answer.contains("122.5"), "{}", squat.answer);
+
+    let unknown = call_tool(
+        "ejercicio",
+        r#"{"actividad":"paracaidismo","minutos":30}"#,
+        &mut ctx,
+    )
+    .unwrap();
+    let unknown_lower = unknown.answer.to_lowercase();
+    assert!(unknown_lower.contains("paracaidismo"), "{}", unknown.answer);
+    assert!(!unknown_lower.contains("kcal"), "no inventa calorías: {}", unknown.answer);
+    assert!(unknown.answer.contains("free-exercise-db"), "{}", unknown.answer);
 }
 
 #[test]

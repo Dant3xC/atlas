@@ -1291,3 +1291,38 @@ input::placeholder {
   color: var(--ink);
   opacity: 0.82;
 }
+
+.dataset-status {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dataset-status-item {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--dim);
+}
+
+.dataset-status-label {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.dataset-status-item.is-installed .dataset-status-label {
+  color: var(--gold);
+}
+
+.dataset-status-item.is-missing .dataset-status-detail {
+  opacity: 0.75;
+}

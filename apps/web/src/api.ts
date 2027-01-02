@@ -252,3 +252,14 @@ export interface ToolSpec {
 }
 
 export const getTools = () => request<ToolSpec[]>("/api/tools");
+
+export interface DatasetStatus {
+  id: string;
+  label: string;
+  installed: boolean;
+  source: string | null;
+  license: string | null;
+  entries: number;
+}
+
+export const getDatasets = () => request<DatasetStatus[]>("/api/datasets");

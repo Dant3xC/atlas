@@ -23,7 +23,10 @@ pub mod when;
 pub use search::{sanitize_query, text_matches};
 pub use semantic::{cosine, top_k, Doc};
 pub use due::{due_between, is_due_today};
-pub use tools::{call_tool, tool_specs, ToolCapture, ToolContext, ToolError, ToolResult, ToolSpec};
+pub use tools::{
+    call_tool, tool_specs, ExerciseDataset, ExerciseEntry, FoodDataset, FoodEntry, Synonym,
+    ToolCapture, ToolContext, ToolError, ToolResult, ToolSpec,
+};
 /// The areas of life ATLAS can work on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Area {

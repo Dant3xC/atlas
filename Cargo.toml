@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/atlas-core", "crates/atlas-server"]
+members = ["crates/atlas-core", "crates/atlas-server", "crates/atlas-datasets"]
 resolver = "2"
 
 [workspace.package]

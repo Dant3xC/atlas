@@ -55,6 +55,52 @@ pub struct ToolCapture {
     pub due_date: Option<String>,
 }
 
+/// Spanish-to-dataset term mapping stored alongside a packaged dataset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Synonym {
+    pub term: String,
+    pub target: String,
+}
+
+/// One food row with values per 100 g.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoodEntry {
+    pub name: String,
+    pub kcal: f64,
+    pub protein: f64,
+    pub carbs: f64,
+    pub fat: f64,
+}
+
+/// Packaged nutrition dataset loaded locally, with its recorded provenance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoodDataset {
+    pub source: String,
+    pub license: String,
+    pub entries: Vec<FoodEntry>,
+    pub synonyms: Vec<Synonym>,
+}
+
+/// One exercise row from the packaged dataset, with its MET estimate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExerciseEntry {
+    pub name: String,
+    pub category: String,
+    pub level: String,
+    pub equipment: String,
+    pub primary_muscles: String,
+    pub met: f64,
+}
+
+/// Packaged exercise dataset loaded locally, with its recorded provenance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExerciseDataset {
+    pub source: String,
+    pub license: String,
+    pub entries: Vec<ExerciseEntry>,
+    pub synonyms: Vec<Synonym>,
+}
+
 /// Everything a tool may read (and, for `registrar_dia`, update in place).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolContext {
@@ -64,6 +110,8 @@ pub struct ToolContext {
     pub captures: Vec<ToolCapture>,
     pub days: Vec<DayEntry>,
     pub retrieval: Vec<Source>,
+    pub food_dataset: Option<FoodDataset>,
+    pub exercise_dataset: Option<ExerciseDataset>,
 }
 
 /// A grounded answer computed in Rust, with the stored sources it used.
@@ -215,7 +263,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "nutricion",
-            description: "Consulta una tabla local mínima de alimentos y aclara si falta el dataset empaquetado.",
+            description: "Consulta alimentos en el dataset empaquetado si está instalado o en la tabla local mínima, citando la fuente.",
             args: schema(
                 vec![
                     (
@@ -232,7 +280,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ejercicio",
-            description: "Estima calorías con una tabla local mínima de actividades y aclara si falta el dataset empaquetado.",
+            description: "Consulta ejercicios en el dataset empaquetado si está instalado o en la tabla local mínima, citando la fuente.",
             args: schema(
                 vec![
                     (
@@ -296,8 +344,8 @@ pub fn call_tool(
         "recordatorio" => recordatorio(&args, ctx),
         "capturas" => capturas(&args, ctx),
         "buscar" => buscar(&args, ctx),
-        "nutricion" => nutricion(&args),
-        "ejercicio" => ejercicio(&args),
+        "nutricion" => nutricion(&args, ctx),
+        "ejercicio" => ejercicio(&args, ctx),
         "registrar_dia" => registrar_dia(&args, ctx),
         _ => unreachable!("TOOL_NAMES and the match stay in sync"),
     }
@@ -628,10 +676,51 @@ fn buscar(args: &[(String, JsonValue)], ctx: &ToolContext) -> Result<ToolResult,
     })
 }
 
-fn nutricion(args: &[(String, JsonValue)]) -> Result<ToolResult, ToolError> {
+fn nutricion(args: &[(String, JsonValue)], ctx: &ToolContext) -> Result<ToolResult, ToolError> {
     check_known_keys(args, &["alimento", "gramos"])?;
     let alimento = required_string(args, "alimento")?;
     let gramos = optional_integer(args, "gramos", 1, 5000)?.unwrap_or(100);
+
+    if let Some(dataset) = ctx.food_dataset.as_ref() {
+        if let Some(entry) = find_food(dataset, &alimento) {
+            let factor = gramos as f64 / 100.0;
+            let kcal = entry.kcal * factor;
+            let protein = entry.protein * factor;
+            let carbs = entry.carbs * factor;
+            let fat = entry.fat * factor;
+            let source = Source {
+                kind: "dataset".into(),
+                source: dataset.source.clone(),
+                text: entry.name.clone(),
+            };
+            return Ok(ToolResult {
+                tool: "nutricion".into(),
+                answer: format!(
+                    "{gramos} g de {} aportan aproximadamente {} kcal, {} g de proteínas, \
+                     {} g de carbohidratos y {} g de grasas (dataset empaquetado: {}; \
+                     licencia: {}).",
+                    entry.name,
+                    format_number(kcal),
+                    format_number(protein),
+                    format_number(carbs),
+                    format_number(fat),
+                    dataset.source,
+                    dataset.license
+                ),
+                sources: vec![source],
+            });
+        }
+        return Ok(ToolResult {
+            tool: "nutricion".into(),
+            answer: format!(
+                "No tengo «{alimento}» en el dataset empaquetado de nutrición ({}). \
+                 No invento macros.",
+                dataset.source
+            ),
+            sources: Vec::new(),
+        });
+    }
+
     let norm = normalize(&alimento);
     let row = FOODS.iter().find(|row| {
         normalize(row.name) == norm
@@ -677,11 +766,54 @@ fn nutricion(args: &[(String, JsonValue)]) -> Result<ToolResult, ToolError> {
     })
 }
 
-fn ejercicio(args: &[(String, JsonValue)]) -> Result<ToolResult, ToolError> {
+fn ejercicio(args: &[(String, JsonValue)], ctx: &ToolContext) -> Result<ToolResult, ToolError> {
     check_known_keys(args, &["actividad", "minutos", "peso_kg"])?;
     let actividad = required_string(args, "actividad")?;
     let minutos = required_integer(args, "minutos", 1, 1440)?;
     let peso = optional_integer(args, "peso_kg", 20, 300)?.unwrap_or(70);
+
+    if let Some(dataset) = ctx.exercise_dataset.as_ref() {
+        if let Some(entry) = find_exercise(dataset, &actividad) {
+            let kcal = entry.met * 3.5 * (peso as f64) / 200.0 * minutos as f64;
+            let muscles = if entry.primary_muscles.trim().is_empty() {
+                "sin datos".to_string()
+            } else {
+                entry.primary_muscles.clone()
+            };
+            let source = Source {
+                kind: "dataset".into(),
+                source: dataset.source.clone(),
+                text: entry.name.clone(),
+            };
+            return Ok(ToolResult {
+                tool: "ejercicio".into(),
+                answer: format!(
+                    "{minutos} minutos de {} para {peso} kg son aproximadamente {} kcal \
+                     (MET {} estimado; dataset empaquetado: {}; licencia: {}). \
+                     Nivel: {}; equipo: {}; músculos: {}.",
+                    entry.name,
+                    format_number(kcal),
+                    format_number(entry.met),
+                    dataset.source,
+                    dataset.license,
+                    entry.level,
+                    entry.equipment,
+                    muscles
+                ),
+                sources: vec![source],
+            });
+        }
+        return Ok(ToolResult {
+            tool: "ejercicio".into(),
+            answer: format!(
+                "No tengo «{actividad}» en el dataset empaquetado de ejercicio ({}). \
+                 No invento calorías.",
+                dataset.source
+            ),
+            sources: Vec::new(),
+        });
+    }
+
     let norm = normalize(&actividad);
     let row = ACTIVITIES.iter().find(|row| {
         normalize(row.name) == norm
@@ -898,6 +1030,121 @@ const ACTIVITIES: &[ActivityRow] = &[
         kcal_per_min_at_70kg: 6.0,
     },
 ];
+
+fn normalized_tokens(s: &str) -> Vec<String> {
+    normalize(s)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_string())
+        .collect()
+}
+
+fn token_matches(target: &str, candidate: &str) -> bool {
+    target == candidate
+        || (target.len() >= 2 && candidate.starts_with(target))
+        || (candidate.len() >= 2 && target.starts_with(candidate))
+}
+
+fn synonym_targets(synonyms: &[Synonym], query: &str) -> Vec<String> {
+    let query_tokens = normalized_tokens(query);
+    if query_tokens.is_empty() {
+        return Vec::new();
+    }
+    synonyms
+        .iter()
+        .filter(|synonym| {
+            let term_tokens = normalized_tokens(&synonym.term);
+            term_tokens == query_tokens
+        })
+        .map(|synonym| synonym.target.clone())
+        .collect()
+}
+
+fn match_score(name: &str, target: &str) -> Option<i64> {
+    let target_tokens = normalized_tokens(target);
+    if target_tokens.is_empty() {
+        return None;
+    }
+    let name_tokens = normalized_tokens(name);
+    let matched = target_tokens
+        .iter()
+        .filter(|target_token| {
+            name_tokens
+                .iter()
+                .any(|name_token| token_matches(target_token, name_token))
+        })
+        .count();
+    if matched == 0 {
+        return None;
+    }
+    let name_joined = name_tokens.join(" ");
+    let target_joined = target_tokens.join(" ");
+    let mut score = matched as i64 * 20;
+    if matched == target_tokens.len() {
+        score += 200;
+    }
+    if name_joined == target_joined {
+        score += 1000;
+    } else if name_joined.starts_with(&target_joined) {
+        score += 50;
+    }
+    score -= name_tokens.len().saturating_sub(target_tokens.len()) as i64;
+    Some(score)
+}
+
+fn find_food<'a>(dataset: &'a FoodDataset, query: &str) -> Option<&'a FoodEntry> {
+    let mut targets = synonym_targets(&dataset.synonyms, query);
+    if targets.is_empty() {
+        targets.push(query.to_string());
+    }
+    let mut best: Option<(i64, &FoodEntry)> = None;
+    for entry in &dataset.entries {
+        let Some(score) = targets
+            .iter()
+            .filter_map(|target| match_score(&entry.name, target))
+            .max()
+        else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            Some((best_score, best_entry)) => {
+                score > best_score || (score == best_score && entry.name < best_entry.name)
+            }
+        };
+        if better {
+            best = Some((score, entry));
+        }
+    }
+    best.map(|(_, entry)| entry)
+}
+
+fn find_exercise<'a>(dataset: &'a ExerciseDataset, query: &str) -> Option<&'a ExerciseEntry> {
+    let mut targets = synonym_targets(&dataset.synonyms, query);
+    if targets.is_empty() {
+        targets.push(query.to_string());
+    }
+    let mut best: Option<(i64, &ExerciseEntry)> = None;
+    for entry in &dataset.entries {
+        let Some(score) = targets
+            .iter()
+            .filter_map(|target| match_score(&entry.name, target))
+            .max()
+        else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            Some((best_score, best_entry)) => {
+                score > best_score || (score == best_score && entry.name < best_entry.name)
+            }
+        };
+        if better {
+            best = Some((score, entry));
+        }
+    }
+    best.map(|(_, entry)| entry)
+}
 
 fn normalize(s: &str) -> String {
     s.chars()

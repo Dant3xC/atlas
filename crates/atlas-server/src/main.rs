@@ -6,8 +6,9 @@ use atlas_core::{
     assistant::{self, Context as AssistantContext, Intent, Source as AssistantSource},
     call_tool, classify, due, markdown::{render_area, render_captures, render_day},
     sanitize_query, streak, text_matches, tool_specs, top_k, when, Area, Answer, Capture,
-    CaptureKind, DayEntry, DayError, DayItem, Doc, Interview, Plan, Profile, PromptKind,
-    ToolCapture, ToolContext, ToolError, ToolResult, ToolSpec,
+    CaptureKind, DayEntry, DayError, DayItem, Doc, ExerciseDataset, ExerciseEntry, FoodDataset,
+    FoodEntry, Interview, Plan, Profile, PromptKind, Synonym, ToolCapture, ToolContext, ToolError,
+    ToolResult, ToolSpec,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -85,10 +86,210 @@ impl Embedder for LocalEmbedder {
     }
 }
 
+#[derive(Clone, Default)]
+struct Datasets {
+    nutrition: Option<FoodDataset>,
+    exercise: Option<ExerciseDataset>,
+}
+
+#[derive(Serialize)]
+struct DatasetStatusDto {
+    id: &'static str,
+    label: &'static str,
+    installed: bool,
+    source: Option<String>,
+    license: Option<String>,
+    entries: usize,
+}
+
+impl Datasets {
+    fn statuses(&self) -> Vec<DatasetStatusDto> {
+        let nutrition = match &self.nutrition {
+            Some(dataset) => DatasetStatusDto {
+                id: "nutrition",
+                label: "Nutrición",
+                installed: true,
+                source: Some(dataset.source.clone()),
+                license: Some(dataset.license.clone()),
+                entries: dataset.entries.len(),
+            },
+            None => DatasetStatusDto {
+                id: "nutrition",
+                label: "Nutrición",
+                installed: false,
+                source: None,
+                license: None,
+                entries: 0,
+            },
+        };
+        let exercise = match &self.exercise {
+            Some(dataset) => DatasetStatusDto {
+                id: "exercise",
+                label: "Ejercicio",
+                installed: true,
+                source: Some(dataset.source.clone()),
+                license: Some(dataset.license.clone()),
+                entries: dataset.entries.len(),
+            },
+            None => DatasetStatusDto {
+                id: "exercise",
+                label: "Ejercicio",
+                installed: false,
+                source: None,
+                license: None,
+                entries: 0,
+            },
+        };
+        vec![nutrition, exercise]
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     db: Db,
     embedder: Arc<dyn Embedder>,
+    datasets: Arc<Datasets>,
+}
+
+fn read_metadata(conn: &rusqlite::Connection) -> Result<BTreeMap<String, String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM metadata")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut meta = BTreeMap::new();
+    for row in rows {
+        let (key, value) = row.map_err(|e| e.to_string())?;
+        meta.insert(key, value);
+    }
+    Ok(meta)
+}
+
+fn read_synonyms(conn: &rusqlite::Connection) -> Result<Vec<Synonym>, String> {
+    let Ok(mut stmt) = conn.prepare("SELECT term, target FROM synonyms ORDER BY term, target") else {
+        return Ok(Vec::new());
+    };
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(Synonym {
+                term: row.get(0)?,
+                target: row.get(1)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut synonyms = Vec::new();
+    for row in rows {
+        synonyms.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(synonyms)
+}
+
+fn load_food_dataset(path: &FsPath) -> Result<Option<FoodDataset>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    let Ok(meta) = read_metadata(&conn) else {
+        return Ok(None);
+    };
+    let source = meta.get("source").cloned().unwrap_or_default();
+    let license = meta.get("license").cloned().unwrap_or_default();
+    if source.trim().is_empty() || license.trim().is_empty() {
+        return Ok(None);
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT name, kcal, protein, carbs, fat FROM foods ORDER BY name, id",
+    ) else {
+        return Ok(None);
+    };
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(FoodEntry {
+                name: row.get(0)?,
+                kcal: row.get(1)?,
+                protein: row.get(2)?,
+                carbs: row.get(3)?,
+                fat: row.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(row.map_err(|e| e.to_string())?);
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let synonyms = read_synonyms(&conn)?;
+    Ok(Some(FoodDataset {
+        source,
+        license,
+        entries,
+        synonyms,
+    }))
+}
+
+fn load_exercise_dataset(path: &FsPath) -> Result<Option<ExerciseDataset>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    let Ok(meta) = read_metadata(&conn) else {
+        return Ok(None);
+    };
+    let source = meta.get("source").cloned().unwrap_or_default();
+    let license = meta.get("license").cloned().unwrap_or_default();
+    if source.trim().is_empty() || license.trim().is_empty() {
+        return Ok(None);
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT name, category, level, equipment, primary_muscles, met \
+         FROM exercises ORDER BY name, id",
+    ) else {
+        return Ok(None);
+    };
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ExerciseEntry {
+                name: row.get(0)?,
+                category: row.get(1)?,
+                level: row.get(2)?,
+                equipment: row.get(3)?,
+                primary_muscles: row.get(4)?,
+                met: row.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(row.map_err(|e| e.to_string())?);
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let synonyms = read_synonyms(&conn)?;
+    Ok(Some(ExerciseDataset {
+        source,
+        license,
+        entries,
+        synonyms,
+    }))
+}
+
+fn load_datasets(dir: &FsPath) -> Datasets {
+    let nutrition = load_food_dataset(&dir.join("nutrition.sqlite"))
+        .ok()
+        .flatten();
+    let exercise = load_exercise_dataset(&dir.join("exercise.sqlite"))
+        .ok()
+        .flatten();
+    Datasets {
+        nutrition,
+        exercise,
+    }
 }
 
 /// What the client needs to render the conversation.
@@ -556,7 +757,7 @@ async fn post_assistant(
 
 /// Read-only view for tools: `today` is built in memory when it was not saved
 /// yet, so a rejected tool call never creates or changes stored state (S4).
-fn tool_context(db: &Db) -> Result<ToolContext, ToolError> {
+fn tool_context(db: &Db, datasets: &Datasets) -> Result<ToolContext, ToolError> {
     let iv = load(db);
     let profile = iv.profile();
     let (date, days, existing_today) = {
@@ -591,11 +792,18 @@ fn tool_context(db: &Db) -> Result<ToolContext, ToolError> {
         captures,
         days,
         retrieval: Vec::new(),
+        food_dataset: datasets.nutrition.clone(),
+        exercise_dataset: datasets.exercise.clone(),
     })
 }
 
-fn execute_tool(db: &Db, name: &str, args_json: &str) -> Result<ToolResult, ToolError> {
-    let mut ctx = tool_context(db)?;
+fn execute_tool(
+    db: &Db,
+    datasets: &Datasets,
+    name: &str,
+    args_json: &str,
+) -> Result<ToolResult, ToolError> {
+    let mut ctx = tool_context(db, datasets)?;
     let result = call_tool(name, args_json, &mut ctx)?;
     if name == "registrar_dia" {
         if let Some(day) = ctx.today.as_ref() {
@@ -632,6 +840,10 @@ async fn get_tools() -> Json<Vec<ToolSpec>> {
     Json(tool_specs())
 }
 
+async fn get_datasets(State(state): State<AppState>) -> Json<Vec<DatasetStatusDto>> {
+    Json(state.datasets.statuses())
+}
+
 async fn post_tool_call(
     State(state): State<AppState>,
     Json(body): Json<ToolCallInput>,
@@ -647,7 +859,8 @@ async fn post_tool_call(
             _ => "{}".to_string(),
         },
     };
-    let result = execute_tool(&state.db, body.name.trim(), &args_json).map_err(ToolCallError)?;
+    let result = execute_tool(&state.db, &state.datasets, body.name.trim(), &args_json)
+        .map_err(ToolCallError)?;
     Ok(Json(result))
 }
 
@@ -1351,6 +1564,7 @@ fn router(state: AppState, web_dir: &str) -> Router {
         .route("/assistant", post(post_assistant))
         .route("/tools", get(get_tools))
         .route("/tools/call", post(post_tool_call))
+        .route("/datasets", get(get_datasets))
         .route("/today", get(get_today))
         .route("/today/toggle", post(post_toggle))
         .route("/today/mood", post(post_mood))
@@ -1378,6 +1592,8 @@ async fn main() {
         .unwrap_or(8787);
     let db_path = std::env::var("ATLAS_DB").unwrap_or_else(|_| "data/atlas.db".to_string());
     let web_dir = std::env::var("ATLAS_WEB").unwrap_or_else(|_| "apps/web/dist".to_string());
+    let datasets_dir =
+        std::env::var("ATLAS_DATASETS").unwrap_or_else(|_| "data/datasets".to_string());
 
     if let Some(parent) = std::path::Path::new(&db_path).parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1389,6 +1605,7 @@ async fn main() {
     let state = AppState {
         db: Arc::new(Mutex::new(open_db(&db_path))),
         embedder: Arc::new(LocalEmbedder::new()),
+        datasets: Arc::new(load_datasets(FsPath::new(&datasets_dir))),
     };
     let app = router(state, &web_dir);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
@@ -1905,23 +2122,24 @@ mod tests {
         save_done_interview(&db);
         create_capture(&db, "Gasté 1500 en comida").unwrap();
 
-        let day = execute_tool(&db, "estado_del_dia", "{}").unwrap();
+        let no_datasets = Datasets::default();
+        let day = execute_tool(&db, &no_datasets, "estado_del_dia", "{}").unwrap();
         assert!(day.answer.contains("0/3"), "{}", day.answer);
         assert!(day.answer.contains("30"), "{}", day.answer);
         assert!(day.answer.contains("Salud"), "{}", day.answer);
 
-        let money = execute_tool(&db, "gastos", "{}").unwrap();
+        let money = execute_tool(&db, &no_datasets, "gastos", "{}").unwrap();
         assert!(money.answer.contains("1500"), "{}", money.answer);
 
-        let food = execute_tool(&db, "nutricion", r#"{"alimento":"manzana"}"#).unwrap();
+        let food = execute_tool(&db, &no_datasets, "nutricion", r#"{"alimento":"manzana"}"#).unwrap();
         assert!(food.answer.to_lowercase().contains("todavía no está instalado"));
 
         let before = list_captures(&db).unwrap().len();
-        let bad = execute_tool(&db, "capturas", r#"{"limite":0}"#).unwrap_err();
+        let bad = execute_tool(&db, &no_datasets, "capturas", r#"{"limite":0}"#).unwrap_err();
         assert_eq!(bad.code(), "out_of_range");
         assert_eq!(list_captures(&db).unwrap().len(), before);
 
-        let bad_reg = execute_tool(&db, "registrar_dia", r#"{"animo":11}"#).unwrap_err();
+        let bad_reg = execute_tool(&db, &no_datasets, "registrar_dia", r#"{"animo":11}"#).unwrap_err();
         assert_eq!(bad_reg.code(), "out_of_range");
         {
             let conn = db.lock().unwrap();
@@ -1929,7 +2147,7 @@ mod tests {
             assert!(load_day(&conn, &date).unwrap().is_none());
         }
 
-        let saved = execute_tool(&db, "registrar_dia", r#"{"animo":8,"nota":"Bien"}"#).unwrap();
+        let saved = execute_tool(&db, &no_datasets, "registrar_dia", r#"{"animo":8,"nota":"Bien"}"#).unwrap();
         assert!(saved.answer.contains("8/10"), "{}", saved.answer);
         assert!(saved.answer.contains("Bien"), "{}", saved.answer);
         {
@@ -1939,5 +2157,167 @@ mod tests {
             assert_eq!(day.mood, Some(8));
             assert_eq!(day.note.as_deref(), Some("Bien"));
         }
+    }
+
+    fn temp_datasets_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "atlas-server-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_fixture_datasets(dir: &FsPath) {
+        let nutrition = rusqlite::Connection::open(dir.join("nutrition.sqlite")).unwrap();
+        nutrition
+            .execute_batch(
+                "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE foods (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     fdc_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     kcal REAL NOT NULL,
+                     protein REAL NOT NULL,
+                     carbs REAL NOT NULL,
+                     fat REAL NOT NULL
+                 );
+                 CREATE TABLE synonyms (
+                     term TEXT NOT NULL,
+                     target TEXT NOT NULL,
+                     PRIMARY KEY (term, target)
+                 );
+                 INSERT INTO metadata VALUES ('dataset', 'nutrition');
+                 INSERT INTO metadata VALUES ('source', 'USDA FoodData Central Foundation Foods');
+                 INSERT INTO metadata VALUES ('license', 'Public domain (CC0 1.0)');
+                 INSERT INTO foods (fdc_id, name, kcal, protein, carbs, fat) VALUES
+                     ('100', 'Rice, white, long grain, unenriched, raw', 365.0, 7.1, 80.0, 0.66);
+                 INSERT INTO synonyms (term, target) VALUES
+                     ('arroz', 'rice white long grain');",
+            )
+            .unwrap();
+        let exercise = rusqlite::Connection::open(dir.join("exercise.sqlite")).unwrap();
+        exercise
+            .execute_batch(
+                "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE exercises (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     source_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     category TEXT NOT NULL,
+                     level TEXT NOT NULL,
+                     equipment TEXT NOT NULL,
+                     primary_muscles TEXT NOT NULL,
+                     met REAL NOT NULL
+                 );
+                 CREATE TABLE synonyms (
+                     term TEXT NOT NULL,
+                     target TEXT NOT NULL,
+                     PRIMARY KEY (term, target)
+                 );
+                 INSERT INTO metadata VALUES ('dataset', 'exercise');
+                 INSERT INTO metadata VALUES ('source', 'free-exercise-db (yuhonas/free-exercise-db)');
+                 INSERT INTO metadata VALUES ('license', 'Public domain (Unlicense)');
+                 INSERT INTO exercises (source_id, name, category, level, equipment, primary_muscles, met) VALUES
+                     ('Bodyweight_Squat', 'Bodyweight Squat', 'strength', 'beginner', 'body only', 'quadriceps', 5.0);
+                 INSERT INTO synonyms (term, target) VALUES
+                     ('sentadillas', 'bodyweight squat');",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn tools_use_packaged_datasets_and_report_status() {
+        let dir = temp_datasets_dir("installed");
+        write_fixture_datasets(&dir);
+        let datasets = load_datasets(&dir);
+        let statuses = datasets.statuses();
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses[0].installed);
+        assert_eq!(
+            statuses[0].source.as_deref(),
+            Some("USDA FoodData Central Foundation Foods")
+        );
+        assert!(statuses[1].installed);
+        assert!(statuses[1]
+            .source
+            .as_deref()
+            .unwrap()
+            .contains("free-exercise-db"));
+
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        let food = execute_tool(
+            &db,
+            &datasets,
+            "nutricion",
+            r#"{"alimento":"arroz","gramos":200}"#,
+        )
+        .unwrap();
+        assert!(food.answer.contains("Rice, white, long grain"), "{}", food.answer);
+        assert!(food.answer.contains("730"), "{}", food.answer);
+        assert!(food.answer.contains("USDA FoodData Central"), "{}", food.answer);
+        assert!(food.sources.iter().any(|s| s.kind == "dataset"));
+
+        let exercise = execute_tool(
+            &db,
+            &datasets,
+            "ejercicio",
+            r#"{"actividad":"sentadillas","minutos":20}"#,
+        )
+        .unwrap();
+        assert!(exercise.answer.contains("Bodyweight Squat"), "{}", exercise.answer);
+        assert!(exercise.answer.contains("122.5"), "{}", exercise.answer);
+        assert!(exercise.answer.contains("free-exercise-db"), "{}", exercise.answer);
+        assert!(exercise.sources.iter().any(|s| s.kind == "dataset"));
+
+        drop(datasets);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tools_fall_back_to_minimal_table_when_dataset_absent() {
+        let dir = temp_datasets_dir("absent");
+        let datasets = load_datasets(&dir);
+        let statuses = datasets.statuses();
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().all(|status| !status.installed));
+        assert!(statuses.iter().all(|status| status.source.is_none()));
+
+        let db: Db = Arc::new(Mutex::new(open_db(":memory:")));
+        let food = execute_tool(
+            &db,
+            &datasets,
+            "nutricion",
+            r#"{"alimento":"manzana"}"#,
+        )
+        .unwrap();
+        assert!(food.answer.contains("52"), "{}", food.answer);
+        assert!(
+            food.answer.to_lowercase().contains("todavía no está instalado")
+                || food.answer.to_lowercase().contains("todavia no esta instalado"),
+            "{}",
+            food.answer
+        );
+        let exercise = execute_tool(
+            &db,
+            &datasets,
+            "ejercicio",
+            r#"{"actividad":"caminar","minutos":30}"#,
+        )
+        .unwrap();
+        assert!(exercise.answer.contains("120"), "{}", exercise.answer);
+        assert!(
+            exercise.answer.to_lowercase().contains("todavía no está instalado")
+                || exercise.answer.to_lowercase().contains("todavia no esta instalado"),
+            "{}",
+            exercise.answer
+        );
+
+        drop(datasets);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
